@@ -73,6 +73,22 @@ jobs:
           path: device
           submodules: recursive
 
+      - name: Restrict macOS storage to the separate unixnu partition
+        run: |
+          set -euo pipefail
+          test "$(git -C device/drivers/ShengUfs rev-parse HEAD)" = d9cdb02ce0f9a601224612cbbc791dc71c101801
+          python3 - <<'PY'
+          from pathlib import Path
+          f = Path("device/drivers/ShengUfs/RootLayout.h")
+          src = f.read_text()
+          before = 'static const char wanted[] = "userdata";'
+          after =  'static const char wanted[] = "unixnu";'
+          if src.count(before) != 1:
+              raise SystemExit("Unexpected UFS layout reader")
+          f.write_text(src.replace(before, after).replace('duplicate userdata partition','duplicate unixnu partition').replace('no userdata partition','no unixnu partition'))
+          PY
+          git -C device/drivers/ShengUfs diff -- RootLayout.h
+
       - name: resolve refs and build paths
         id: refs
         env:
@@ -353,6 +369,7 @@ jobs:
             args+=(--init-data)
           fi
           scripts/package.sh "${args[@]}"
+          grep -F 'static const char wanted[] = "unixnu";' drivers/ShengUfs/RootLayout.h
 
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
