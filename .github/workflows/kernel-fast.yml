@@ -106,12 +106,21 @@ jobs:
 
       - name: minimal kernel build tools
         run: |
-          brew install dtc llvm lld cmake ninja bison unifdef zstd blacktop/tap/ipsw
+          set -euo pipefail
+          # Reuse preinstalled llvm@20, cmake, ninja, zstd on macos-26-intel to avoid compiling llvm from source
+          LLVM20_PREFIX=$(brew --prefix llvm@20)
+          LLVM_LINK=$(brew --prefix llvm)
+          [ -x "$LLVM20_PREFIX/bin/llvm-objcopy" ] || { echo "missing preinstalled llvm@20"; exit 1; }
+          if [ ! -e "$LLVM_LINK" ]; then
+            ln -sfn "$LLVM20_PREFIX" "$LLVM_LINK"
+          fi
+          brew install dtc bison unifdef blacktop/tap/ipsw
           BISON_PREFIX=$(brew --prefix bison)
           echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
           for t in clang xcodebuild make git ninja cmake dtc aea compression_tool ipsw unifdef zstd; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
+          [ -x "$(brew --prefix llvm)/bin/llvm-objcopy" ] || { echo "missing llvm-objcopy"; exit 1; }
 
       - name: prepare wifi headers and small proprietary firmware
         working-directory: device
