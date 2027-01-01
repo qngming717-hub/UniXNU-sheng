@@ -1,0 +1,1627 @@
+diff --git a/README.md b/README.md
+index f02f8ee..ec6704e 100644
+--- a/README.md
++++ b/README.md
+@@ -5,3 +5,5 @@ Qualcomm WCN7850 Bluetooth driver for XNU over GENI UART (`btqca.c` bring-up bri
+ - Supports pairing, reboot persistence, A2DP audio, BLE Continuity advertising, and 2.4 GHz Wi-Fi/AWDL LE scan coexistence pacing.
+ 
+ Build and interface details: [documentation](https://unixnu.com/drivers/qca-bluetooth). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
++
++Boards can opt in to BLE stylus discovery with `qbt_set_stylus_adv_config` after controller startup. Run `python3 tools/test-ble-adv.py` to check default forwarding, profile selection and split H4 input.
+diff --git a/include/qbt.h b/include/qbt.h
+index 1e7efce..bb4b821 100644
+--- a/include/qbt.h
++++ b/include/qbt.h
+@@ -4,6 +4,7 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include "qbt_ble_adv_fixup.h"
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -58,6 +59,9 @@ struct qbt_stats {
+      * tx_refused: writes an idle UART did not take. */
+     uint64_t clock_reverts, tx_refused;
+     uint64_t coex_clamps, coex_restores;
++    uint64_t stylus_adv_rewrites;
++    /* le_conn_param_clamps: remote LE connection parameter requests rewritten to the floor. */
++    uint64_t le_conn_param_clamps;
+     struct qbt_discovery_stats discovery;
+ };
+ struct qbt_info {
+@@ -90,6 +94,26 @@ void qbt_get_stats(const struct qbt *, struct qbt_stats *);
+  * restoring the host's last unclamped scan parameters when active clears. */
+ void qbt_set_wifi_coex(struct qbt *, bool active);
+ bool qbt_coex_clamp_le_scan_cmd(uint8_t *cmd, size_t len, bool coex_active);
++#define QBT_STYLUS_ADV_API 1
++/* Opt-in board registration for BLE stylus ADV discoverability fixup.
++ * Register after every successful qbt_boot(), before enabling the service.
++ * Default OFF: pass a static profile table (profiles, count) and an optional
++ * dock-MAC callback (fn, ctx) to enable; pass NULL/0 to disable. */
++typedef int (*qbt_stylus_adv_target_fn)(void *ctx, uint8_t mac_le[6], uint32_t *profile_idx);
++void qbt_set_stylus_adv_config(struct qbt *, const qbt_stylus_adv_profile *profiles,
++                               unsigned count, qbt_stylus_adv_target_fn fn, void *ctx);
++#define QBT_LE_CONN_PARAM_API 1
++/* Opt-in floor for HCI_LE_Remote_Connection_Parameter_Request (0x3E/0x06) intervals in 1.25 ms
++ * units. 0 (the qbt_create default) leaves requests untouched; nonzero values are kept within
++ * 0x0006..0x0C80. A host rejecting requests below its own minimum instead of clamping them
++ * leaves the peripheral in its slow power-save interval. The board may set, change or clear (0)
++ * the floor at any time; it persists across qbt_boot, including Bluetooth off/on and recovery
++ * from a controller fault. */
++void qbt_set_le_conn_param_min_interval(struct qbt *, uint16_t min_interval);
++/* Pure helper on the H4-stripped 13-byte request: raises Interval_Min to min_interval and
++ * Interval_Max with it while keeping the supervision timeout invariant. Malformed requests
++ * are left untouched. Returns true only when bytes were rewritten. */
++bool qbt_clamp_le_remote_conn_param_req(uint8_t *evt, size_t len, uint16_t min_interval);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/include/qbt_ble_adv_fixup.h b/include/qbt_ble_adv_fixup.h
+new file mode 100644
+index 0000000..37b3d71
+--- /dev/null
++++ b/include/qbt_ble_adv_fixup.h
+@@ -0,0 +1,363 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Pure-C, board-agnostic BLE Advertising Report (LE Meta Subevents 0x02 & 0x0D)
++ * discoverability fixup engine for styluses whose raw advertising packets omit
++ * standard AD fields (Flags 0x01, HID UUID 0x1812, Appearance, Local Name 0x09)
++ * required by macOS System Settings -> Bluetooth.
++ *
++ * Default OFF: does nothing unless a board explicitly registers a profile table
++ * via qbt_set_stylus_adv_config(). Zero board-specific identifiers live here.
++ *
++ * Supports two complementary matching paths when enabled:
++ *   1. Exact 6-byte MAC from an optional board dock callback.
++ *   2. Profile-driven raw AD local-name prefix match (and optional OUI filter)
++ *      with automatic 4-slot MAC learning so a match on SCAN_RSP immediately
++ *      enables rewriting of subsequent nameless ADV_IND packets from that pen.
++ *
++ * Zero OS/XNU dependencies: shared between qbt_core.c and host ASan tests. */
++#ifndef QBT_BLE_ADV_FIXUP_H
++#define QBT_BLE_ADV_FIXUP_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define QBT_STYLUS_ADDR_TYPE_ANY 0xffu
++#define QBT_STYLUS_CACHE_SLOTS 4u
++
++/*
++ * Board-supplied BLE Stylus Advertising Profile.
++ *
++ * Board drivers define a static const array of qbt_stylus_adv_profile entries
++ * and register it with qbt_set_stylus_adv_config().
++ */
++typedef struct {
++    const char *name;        /* Local Name exposed to host Bluetooth UI */
++    uint16_t appearance;     /* AD Type 0x19 Appearance (e.g. 0x03C2 HID Pointing/Mouse) */
++    uint16_t service_uuid16; /* AD Type 0x03 Complete 16-bit Service UUID (e.g. 0x1812 HID) */
++    uint8_t flags;           /* AD Type 0x01 Flags (0x06 = LE General Discoverable | BR/EDR Not Supported) */
++    uint8_t addr_type;       /* Expected HCI Address_Type, or QBT_STYLUS_ADDR_TYPE_ANY (0xFF) */
++    uint8_t match_oui[3];    /* Optional 3-byte display-order OUI filter; {0,0,0} = disabled */
++    const char *match_name;  /* Optional raw AD local name prefix filter (works without dock MAC) */
++} qbt_stylus_adv_profile;
++
++typedef struct {
++    bool has_mac;
++    uint8_t mac_le[6];    /* 6-byte BD_ADDR in HCI little-endian wire order */
++    uint32_t profile_idx; /* Index into profiles[] when has_mac is true */
++} qbt_stylus_adv_target;
++
++typedef struct {
++    bool valid;
++    uint8_t addr_type;
++    uint8_t mac_le[6];
++    uint32_t profile_idx;
++} qbt_stylus_adv_cache_entry;
++
++typedef struct {
++    qbt_stylus_adv_cache_entry entries[QBT_STYLUS_CACHE_SLOTS];
++    unsigned next_slot;
++} qbt_stylus_adv_cache;
++
++static inline unsigned qbt_adv_cstrlen(const char *s) {
++    unsigned n = 0;
++    if (!s) return 0;
++    while (s[n] != '\0') ++n;
++    return n;
++}
++
++static inline bool qbt_adv_eq(const uint8_t *a, const uint8_t *b, unsigned n) {
++    for (unsigned i = 0; i < n; ++i) {
++        if (a[i] != b[i]) return false;
++    }
++    return true;
++}
++
++static inline void qbt_adv_copy(uint8_t *dst, const uint8_t *src, unsigned n) {
++    for (unsigned i = 0; i < n; ++i) dst[i] = src[i];
++}
++
++static inline bool qbt_adv_oui_enabled(const uint8_t oui[3]) {
++    return (oui[0] | oui[1] | oui[2]) != 0u;
++}
++
++static inline bool qbt_adv_oui_matches_le(const uint8_t addr_le[6], const uint8_t oui[3]) {
++    /* Display order OUI[0..2] lives at addr_le[5], addr_le[4], addr_le[3]. */
++    return addr_le[5] == oui[0] && addr_le[4] == oui[1] && addr_le[3] == oui[2];
++}
++
++static inline bool qbt_adv_data_has_name_prefix(const uint8_t *ad, unsigned ad_len, const char *prefix) {
++    const unsigned prefix_len = qbt_adv_cstrlen(prefix);
++    if (!prefix_len || !ad) return false;
++    unsigned off = 0;
++    while (off < ad_len) {
++        const uint8_t field_len = ad[off++];
++        if (field_len == 0u) break;
++        if (off + field_len > ad_len) break;
++        const uint8_t ad_type = ad[off];
++        if ((ad_type == 0x08u || ad_type == 0x09u) && (unsigned)(field_len - 1u) >= prefix_len) {
++            if (qbt_adv_eq(ad + off + 1u, (const uint8_t *)prefix, prefix_len)) return true;
++        }
++        off += field_len;
++    }
++    return false;
++}
++
++static inline void qbt_adv_cache_learn(qbt_stylus_adv_cache *cache, uint8_t addr_type,
++                                       const uint8_t addr_le[6],
++                                       uint32_t profile_idx) {
++    if (!cache) return;
++    for (unsigned i = 0; i < QBT_STYLUS_CACHE_SLOTS; ++i) {
++        if (cache->entries[i].valid && cache->entries[i].addr_type == addr_type &&
++            qbt_adv_eq(cache->entries[i].mac_le, addr_le, 6u)) {
++            cache->entries[i].profile_idx = profile_idx;
++            return;
++        }
++    }
++    const unsigned slot = cache->next_slot % QBT_STYLUS_CACHE_SLOTS;
++    cache->entries[slot].valid = true;
++    cache->entries[slot].addr_type = addr_type;
++    qbt_adv_copy(cache->entries[slot].mac_le, addr_le, 6u);
++    cache->entries[slot].profile_idx = profile_idx;
++    cache->next_slot = (slot + 1u) % QBT_STYLUS_CACHE_SLOTS;
++}
++
++static inline const qbt_stylus_adv_profile *qbt_adv_match_profile(
++    const qbt_stylus_adv_profile *profiles, unsigned profile_count,
++    const qbt_stylus_adv_target *target,
++    qbt_stylus_adv_cache *cache,
++    uint8_t addr_type, const uint8_t addr_le[6],
++    const uint8_t *ad, unsigned ad_len) {
++    if (!profiles || !profile_count) return NULL;
++
++    /* 1. Exact MAC match from board dock / latched state (highest priority). */
++    if (addr_type != 0xffu && target && target->has_mac && target->profile_idx < profile_count) {
++        const qbt_stylus_adv_profile *p = &profiles[target->profile_idx];
++        if ((p->addr_type == QBT_STYLUS_ADDR_TYPE_ANY || p->addr_type == addr_type) &&
++            qbt_adv_eq(addr_le, target->mac_le, 6u)) {
++            return p;
++        }
++    }
++
++    /* 2. Profile-driven name-prefix / OUI matching; learns MAC for subsequent nameless ADV_INDs. */
++    for (unsigned i = 0; i < profile_count; ++i) {
++        const qbt_stylus_adv_profile *p = &profiles[i];
++        const bool has_name = p->match_name && p->match_name[0] != '\0';
++        const bool has_oui = qbt_adv_oui_enabled(p->match_oui);
++        if (!has_name && !has_oui) continue;
++        if (p->addr_type != QBT_STYLUS_ADDR_TYPE_ANY && p->addr_type != addr_type) continue;
++        if (has_oui && (addr_type == 0xffu || !qbt_adv_oui_matches_le(addr_le, p->match_oui))) continue;
++        if (has_name && !qbt_adv_data_has_name_prefix(ad, ad_len, p->match_name)) continue;
++        if (addr_type != 0xffu) qbt_adv_cache_learn(cache, addr_type, addr_le, i);
++        return p;
++    }
++
++    /* 3. Learned MAC cache (populated when SCAN_RSP or an earlier ADV_IND matched step 2). */
++    if (cache) {
++        for (unsigned i = 0; i < QBT_STYLUS_CACHE_SLOTS; ++i) {
++            if (!cache->entries[i].valid || cache->entries[i].addr_type != addr_type) continue;
++            if (cache->entries[i].profile_idx >= profile_count) continue;
++            if (!qbt_adv_eq(cache->entries[i].mac_le, addr_le, 6u)) continue;
++            const qbt_stylus_adv_profile *p = &profiles[cache->entries[i].profile_idx];
++            if (p->addr_type == QBT_STYLUS_ADDR_TYPE_ANY || p->addr_type == addr_type)
++                return p;
++        }
++    }
++    return NULL;
++}
++
++static inline unsigned qbt_adv_build_payload(const qbt_stylus_adv_profile *p,
++                                             bool is_scan_rsp,
++                                             uint8_t *out, unsigned max_len) {
++    unsigned used = 0;
++    if (!p || !out || max_len == 0u) return 0;
++
++    if (!is_scan_rsp) {
++        if (p->flags && used + 3u <= max_len) {
++            out[used++] = 2u;
++            out[used++] = 0x01u; /* Flags */
++            out[used++] = p->flags;
++        }
++        if (p->service_uuid16 && used + 4u <= max_len) {
++            out[used++] = 3u;
++            out[used++] = 0x03u; /* Complete List of 16-bit Service Class UUIDs */
++            out[used++] = (uint8_t)(p->service_uuid16 & 0xffu);
++            out[used++] = (uint8_t)(p->service_uuid16 >> 8);
++        }
++        if (p->appearance && used + 4u <= max_len) {
++            out[used++] = 3u;
++            out[used++] = 0x19u; /* Appearance */
++            out[used++] = (uint8_t)(p->appearance & 0xffu);
++            out[used++] = (uint8_t)(p->appearance >> 8);
++        }
++    }
++
++    const unsigned full_name_len = qbt_adv_cstrlen(p->name);
++    if (full_name_len > 0u && used + 3u <= max_len) {
++        const unsigned remaining = max_len - used - 2u;
++        const unsigned avail = remaining < 254u ? remaining : 254u;
++        const unsigned copy_len = full_name_len <= avail ? full_name_len : avail;
++        const uint8_t ad_type = (copy_len == full_name_len) ? 0x09u : 0x08u;
++        out[used++] = (uint8_t)(copy_len + 1u);
++        out[used++] = ad_type;
++        qbt_adv_copy(out + used, (const uint8_t *)p->name, copy_len);
++        used += copy_len;
++    }
++
++    if (is_scan_rsp) {
++        if (p->service_uuid16 && used + 4u <= max_len) {
++            out[used++] = 3u;
++            out[used++] = 0x03u;
++            out[used++] = (uint8_t)(p->service_uuid16 & 0xffu);
++            out[used++] = (uint8_t)(p->service_uuid16 >> 8);
++        }
++        if (p->appearance && used + 4u <= max_len) {
++            out[used++] = 3u;
++            out[used++] = 0x19u;
++            out[used++] = (uint8_t)(p->appearance & 0xffu);
++            out[used++] = (uint8_t)(p->appearance >> 8);
++        }
++    }
++    return used;
++}
++
++/*
++ * Inspects a complete HCI Event packet (without H4 type byte 0x04) in in_evt[0..in_len-1].
++ * Supports:
++ *   - LE Meta Event (0x3E), Subevent 0x02 (LE Advertising Report)
++ *   - LE Meta Event (0x3E), Subevent 0x0D (LE Extended Advertising Report)
++ *
++ * Returns true if at least one report was matched and rewritten into out_evt[0..*out_len-1].
++ * Returns false (leaving original event to be forwarded verbatim) if profiles is NULL/empty,
++ * no report matched, the input event is malformed, or the rewritten event exceeds 257 bytes.
++ */
++static inline bool qbt_ble_adv_fixup_event(
++    const uint8_t *in_evt, unsigned in_len,
++    uint8_t *out_evt, unsigned out_cap,
++    const qbt_stylus_adv_profile *profiles, unsigned profile_count,
++    const qbt_stylus_adv_target *target,
++    qbt_stylus_adv_cache *cache,
++    unsigned *out_len) {
++    if (!in_evt || !out_evt || !out_len || !profiles || !profile_count ||
++        in_len < 4u || out_cap < 4u) {
++        return false;
++    }
++    if (in_evt[0] != 0x3eu) return false;
++    if ((unsigned)in_evt[1] + 2u != in_len) return false;
++
++    const uint8_t subevent = in_evt[2];
++    const uint8_t num_reports = in_evt[3];
++    if ((subevent != 0x02u && subevent != 0x0du) || num_reports == 0u) return false;
++
++    const unsigned max_evt = out_cap < 257u ? out_cap : 257u;
++    out_evt[0] = 0x3eu;
++    out_evt[1] = 0u; /* filled at end */
++    out_evt[2] = subevent;
++    out_evt[3] = num_reports;
++
++    unsigned in_off = 4u;
++    unsigned out_off = 4u;
++    bool rewrote_any = false;
++
++    for (unsigned r = 0; r < num_reports; ++r) {
++        if (subevent == 0x02u) {
++            /* Legacy LE Advertising Report:
++             * Event_Type(1), Addr_Type(1), Addr(6), Data_Len(1), Data(Data_Len), RSSI(1) */
++            if (in_off + 10u > in_len) return false;
++            const uint8_t ev_type = in_evt[in_off];
++            const uint8_t addr_type = in_evt[in_off + 1u];
++            const uint8_t *addr = in_evt + in_off + 2u;
++            const uint8_t data_len = in_evt[in_off + 8u];
++            if (in_off + 10u + data_len > in_len) return false;
++            const uint8_t *ad = in_evt + in_off + 9u;
++            const uint8_t rssi = in_evt[in_off + 9u + data_len];
++
++            const bool is_adv_ind = (ev_type == 0x00u);
++            const bool is_scan_rsp = (ev_type == 0x04u);
++            const qbt_stylus_adv_profile *prof =
++                (is_adv_ind || is_scan_rsp)
++                    ? qbt_adv_match_profile(profiles, profile_count, target, cache,
++                                            addr_type, addr, ad, data_len)
++                    : NULL;
++
++            if (prof) {
++                uint8_t rebuilt[31];
++                const unsigned new_len = qbt_adv_build_payload(prof, is_scan_rsp, rebuilt, 31u);
++                if (new_len > 0u && out_off + 10u + new_len <= max_evt) {
++                    qbt_adv_copy(out_evt + out_off, in_evt + in_off, 8u);
++                    out_evt[out_off + 8u] = (uint8_t)new_len;
++                    qbt_adv_copy(out_evt + out_off + 9u, rebuilt, new_len);
++                    out_evt[out_off + 9u + new_len] = rssi;
++                    out_off += 10u + new_len;
++                    in_off += 10u + data_len;
++                    rewrote_any = true;
++                    continue;
++                }
++            }
++
++            const unsigned raw_sz = 10u + (unsigned)data_len;
++            if (out_off + raw_sz > max_evt) return false;
++            qbt_adv_copy(out_evt + out_off, in_evt + in_off, raw_sz);
++            out_off += raw_sz;
++            in_off += raw_sz;
++        } else {
++            /* Extended LE Advertising Report (0x0D):
++             * Fixed 24-byte header + Data(Data_Len)
++             * [0..1] Event_Type, [2] Addr_Type, [3..8] Addr, [23] Data_Len */
++            if (in_off + 24u > in_len) return false;
++            const uint16_t ev_type = (uint16_t)(in_evt[in_off] | ((uint16_t)in_evt[in_off + 1u] << 8));
++            const uint8_t addr_type = in_evt[in_off + 2u];
++            const uint8_t *addr = in_evt + in_off + 3u;
++            const uint8_t data_len = in_evt[in_off + 23u];
++            if (in_off + 24u + data_len > in_len) return false;
++            const uint8_t *ad = in_evt + in_off + 24u;
++
++            const bool data_complete = ((ev_type & 0x0060u) == 0u);
++            const bool is_scan_rsp = data_complete && ((ev_type & 0x0008u) != 0u);
++            const bool is_conn_undir = data_complete && ((ev_type & 0x0001u) != 0u) &&
++                                       ((ev_type & 0x0004u) == 0u) && !is_scan_rsp;
++            const bool is_legacy_pdu = ((ev_type & 0x0010u) != 0u);
++
++            const qbt_stylus_adv_profile *prof =
++                (is_conn_undir || is_scan_rsp)
++                    ? qbt_adv_match_profile(profiles, profile_count, target, cache,
++                                            addr_type, addr, ad, data_len)
++                    : NULL;
++
++            if (prof) {
++                uint8_t rebuilt[64];
++                const unsigned cap = is_legacy_pdu ? 31u : (unsigned)sizeof(rebuilt);
++                const unsigned new_len = qbt_adv_build_payload(prof, is_scan_rsp, rebuilt, cap);
++                if (new_len > 0u && out_off + 24u + new_len <= max_evt) {
++                    qbt_adv_copy(out_evt + out_off, in_evt + in_off, 23u);
++                    out_evt[out_off + 23u] = (uint8_t)new_len;
++                    qbt_adv_copy(out_evt + out_off + 24u, rebuilt, new_len);
++                    out_off += 24u + new_len;
++                    in_off += 24u + data_len;
++                    rewrote_any = true;
++                    continue;
++                }
++            }
++
++            const unsigned raw_sz = 24u + (unsigned)data_len;
++            if (out_off + raw_sz > max_evt) return false;
++            qbt_adv_copy(out_evt + out_off, in_evt + in_off, raw_sz);
++            out_off += raw_sz;
++            in_off += raw_sz;
++        }
++    }
++
++    if (in_off != in_len || !rewrote_any || out_off > 257u) return false;
++    out_evt[1] = (uint8_t)(out_off - 2u);
++    *out_len = out_off;
++    return true;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/qbt_core.c b/src/qbt_core.c
+index 308e92d..68ccc89 100644
+--- a/src/qbt_core.c
++++ b/src/qbt_core.c
+@@ -2,6 +2,7 @@
+ /* H4 framing and Qualcomm IBS, following Linux hci_qca and h4_recv_buf.
+  * Byte storage is bounded. The executor sleeps on actual work/deadline events. */
+ #include "qbt_internal.h"
++#include "qbt_ble_adv_fixup.h"
+ #include <stdarg.h>
+ #define SLEEP_IND 0xfe
+ #define WAKE_IND 0xfd
+@@ -25,6 +26,59 @@ static bool flush(struct qbt *q) {
+     q->forward_offset = q->forward_length = 0;
+     return true;
+ }
++static bool flush_le_pending(struct qbt *q) {
++    while (q->le_pending_count) {
++        if (!flush(q)) return false;
++        unsigned n = q->le_pending_length[0];
++        memcpy(q->forward, q->le_pending[0], n);
++        q->forward_length = n; q->forward_offset = 0;
++        q->le_pending_count--;
++        if (q->le_pending_count) {
++            memcpy(q->le_pending[0], q->le_pending[1], sizeof(q->le_pending[0]));
++            q->le_pending_length[0] = q->le_pending_length[1];
++        }
++        if (!flush(q)) return false;
++    }
++    return true;
++}
++static bool queue_le_pending(struct qbt *q, const uint8_t *event, unsigned length) {
++    if (q->le_pending_count == 2 || length > sizeof(q->le_pending[0])) return false;
++    unsigned at = q->le_pending_count++;
++    memcpy(q->le_pending[at], event, length); q->le_pending_length[at] = (uint8_t)length;
++    return true;
++}
++static void le_reset(struct qbt *q) {
++    q->le_handle_count = 0; q->le_features_valid = false;
++    memset(q->le_ready, 0, sizeof(q->le_ready));
++    memset(q->le_features, 0, sizeof(q->le_features));
++}
++static int le_index(const struct qbt *q, uint16_t handle) {
++    handle &= 0x0fffu;
++    for (unsigned i = 0; i < q->le_handle_count; ++i)
++        if (q->le_handles[i] == handle) return (int)i;
++    return -1;
++}
++static void le_add(struct qbt *q, uint16_t handle) {
++    handle &= 0x0fffu;
++    int at = le_index(q, handle);
++    if (at >= 0) { q->le_ready[at] = 0; return; }
++    if (q->le_handle_count == sizeof(q->le_handles) / sizeof(q->le_handles[0])) return;
++    at = (int)q->le_handle_count++;
++    q->le_handles[at] = handle; q->le_ready[at] = 0;
++}
++static void le_remove(struct qbt *q, uint16_t handle) {
++    int at = le_index(q, handle);
++    if (at < 0) return;
++    q->le_handle_count--;
++    q->le_handles[at] = q->le_handles[q->le_handle_count];
++    q->le_ready[at] = q->le_ready[q->le_handle_count];
++}
++static void le_mark(struct qbt *q, uint16_t handle, uint8_t ready) {
++    int at = le_index(q, handle); if (at >= 0) q->le_ready[at] |= ready;
++}
++static uint16_t event_handle(const uint8_t *e, unsigned at) {
++    return (uint16_t)(e[at] | ((uint16_t)(e[at + 1] & 0x0fu) << 8));
++}
+ /* An idle UART that takes nothing is not running (stopped engine, clock off below this layer). No completion will
+  * announce when it runs again, so the write is tried again at the poll interval. */
+ static size_t uart_write(struct qbt *q, uint64_t t, const uint8_t *p, size_t n) {
+@@ -135,9 +189,42 @@ static size_t tx_advance(struct qbt_tx_frame *f, const uint8_t *p, size_t n,
+     }
+     return i;
+ }
++static void le_observe(struct qbt *q, const uint8_t *e, unsigned n) {
++    if (n == 14 && e[0] == 0x0e && e[2] == 1 && e[3] == 0x03 && e[4] == 0x20 && !e[5]) {
++        memcpy(q->le_features, e + 6, 8); q->le_features_valid = true;
++    } else if (n >= 6 && e[0] == 0x3e && !e[3] &&
++               (e[2] == 0x01 || e[2] == 0x0a || e[2] == 0x29)) {
++        le_add(q, event_handle(e, 4));
++    } else if (n >= 6 && !e[2] && (e[0] == 0x05 || e[0] == 0x03 || e[0] == 0x2c)) {
++        le_remove(q, event_handle(e, 3));
++    } else if (n == 13 && e[0] == 0x3e && e[1] == 0x0b && e[2] == 0x07) {
++        le_mark(q, event_handle(e, 3), 0x01);
++    } else if (n == 8 && e[0] == 0x3e && e[1] == 0x06 && e[2] == 0x0c && !e[3]) {
++        le_mark(q, event_handle(e, 4), 0x02);
++    }
++}
++static void le_complete_ready(struct qbt *q, const uint8_t *e, unsigned n) {
++    if (n != 14 || e[0] != 0x3e || e[1] != 0x0c || e[2] != 0x04 || e[3]) return;
++    uint16_t handle = event_handle(e, 4); int at = le_index(q, handle);
++    if (at < 0) return;
++    uint8_t lo = (uint8_t)handle, hi = (uint8_t)((handle >> 8) & 0x0fu);
++    /* A passive peer can advertise DLE / 2M and leave bluetoothd waiting for
++     * events this controller never emits. Preserve real-event suppression. */
++    if ((e[6] & 0x20u) && (!q->le_features_valid || (q->le_features[0] & 0x20u)) &&
++        !(q->le_ready[at] & 0x01)) {
++        const uint8_t length_changed[14] = {4, 0x3e, 0x0b, 0x07, lo, hi,
++            0x1b, 0, 0x48, 0x01, 0x1b, 0, 0x48, 0x01};
++        if (queue_le_pending(q, length_changed, sizeof(length_changed))) q->le_ready[at] |= 0x01;
++    }
++    if ((e[7] & 0x01u) && (!q->le_features_valid || (q->le_features[1] & 0x09u)) &&
++        !(q->le_ready[at] & 0x02)) {
++        const uint8_t phy_changed[9] = {4, 0x3e, 0x06, 0x0c, 0, lo, hi, 1, 1};
++        if (queue_le_pending(q, phy_changed, sizeof(phy_changed))) q->le_ready[at] |= 0x02;
++    }
++}
+ static void event(struct qbt *q) {
+     const uint8_t *e = q->event; unsigned n = q->event_length;
+-    trace_event(q, e, n);
++    trace_event(q, e, n); le_observe(q, e, n);
+     if (n >= 3 && e[0] == 0x10) { q->stats.hardware_errors++; q->stats.last_hardware_error = e[2]; }
+     /* The speed change completes after the switch, at the new rate. */
+     if (n >= 5 && e[0] == 0x0e && e[3] == 0x48 && e[4] == 0xfc) q->speed_reply = true;
+@@ -171,10 +258,46 @@ static void event(struct qbt *q) {
+     }
+     if (q->service && !q->drop) {
+         discovery_event(&q->stats.discovery, e, n);
+-        q->forward[0] = 4; memcpy(q->forward + 1, e, n);
+-        q->forward_length = n + 1;
++        q->forward[0] = 4;
++        unsigned out_len = n;
++        bool rewrote = false;
++        if (q->stylus_adv_profiles && q->stylus_adv_profile_count &&
++            n >= 4u && e[0] == 0x3eu && (e[2] == 0x02u || e[2] == 0x0du)) {
++            qbt_stylus_adv_target target = {0};
++            if (q->stylus_adv_target) {
++                uint32_t pidx = 0;
++                if (q->stylus_adv_target(q->stylus_adv_ctx, target.mac_le, &pidx)) {
++                    target.has_mac = true;
++                    target.profile_idx = pidx;
++                }
++            }
++            unsigned fixed_len = 0;
++            if (qbt_ble_adv_fixup_event(e, n, q->forward + 1,
++                                        (unsigned)(sizeof(q->forward) - 1u),
++                                        q->stylus_adv_profiles, q->stylus_adv_profile_count,
++                                        &target, &q->stylus_adv_cache, &fixed_len)) {
++                out_len = fixed_len;
++                rewrote = true;
++                q->stats.stylus_adv_rewrites++;
++            }
++        }
++        if (!rewrote) memcpy(q->forward + 1, e, n);
++        /* Only the forwarded copy is rewritten; q->event keeps what the controller sent. */
++        if (qbt_clamp_le_remote_conn_param_req(q->forward + 1, out_len, q->le_conn_param_min_interval))
++            q->stats.le_conn_param_clamps++;
++        q->forward_length = out_len + 1u;
++        le_complete_ready(q, e, n);
+     } else q->stats.unmatched_events++;
+ }
++void qbt_set_stylus_adv_config(struct qbt *q, const qbt_stylus_adv_profile *profiles,
++                               unsigned count, qbt_stylus_adv_target_fn fn, void *ctx) {
++    if (!q) return;
++    q->stylus_adv_profiles = (profiles && count) ? profiles : NULL;
++    q->stylus_adv_profile_count = (profiles && count) ? count : 0u;
++    q->stylus_adv_target = fn;
++    q->stylus_adv_ctx = ctx;
++    memset(&q->stylus_adv_cache, 0, sizeof(q->stylus_adv_cache));
++}
+ struct qbt *qbt_create(const struct qbt_platform *p) {
+     if (!p || !p->allocate || !p->release || !p->now_ns || !p->uart_write ||
+         !p->uart_drained || !p->uart_speed || !p->uart_flow || !p->clock ||
+@@ -191,7 +314,7 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
+     if (q->info.state == 3) return 0;
+     size_t i = 0;
+     while (i < length) {
+-        if (!flush(q)) break;
++        if (!flush(q) || !flush_le_pending(q)) break;
+         if (!q->header_need && !q->body) {
+             uint8_t b = data[i++];
+             if (b == WAKE_IND) {
+@@ -232,7 +355,7 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
+         i += n; q->body -= (unsigned)n;
+         if (!q->body && q->type == 4) event(q);
+     }
+-    q->stats.rx_bytes += i; (void)flush(q); return i;
++    q->stats.rx_bytes += i; (void)flush(q); (void)flush_le_pending(q); return i;
+ }
+ /* 2.4 GHz BT/Wi-Fi coexistence clamp for LE Scan Parameters (0x200B) and
+  * LE Extended Scan Parameters (0x2041). Operates on H4-stripped command bytes:
+@@ -304,6 +427,13 @@ static void tx_ring_push(struct qbt *q, const uint8_t *p, size_t n) {
+ static void coex_finish_cmd(struct qbt *q) {
+     if (q->in_cmd_len >= 4u && q->in_cmd[0] == 1u) {
+         uint16_t op = (uint16_t)(q->in_cmd[1] | ((uint16_t)q->in_cmd[2] << 8));
++        if (op == 0x0c03u) le_reset(q);
++        if (op == 0x2001u && q->in_cmd_len == 12u && (q->in_cmd[4] & 0x01u)) {
++            /* Ask for the events bluetoothd requires for LE link readiness;
++             * unsupported local capabilities remain masked. */
++            if (!q->le_features_valid || (q->le_features[0] & 0x20u)) q->in_cmd[4] |= 0x40u;
++            if (!q->le_features_valid || (q->le_features[1] & 0x09u)) q->in_cmd[5] |= 0x08u;
++        }
+         if (op == 0x200bu || op == 0x2041u) {
+             memcpy(q->coex_saved_cmd, q->in_cmd, q->in_cmd_len);
+             q->coex_saved_len = q->in_cmd_len;
+@@ -409,12 +539,56 @@ void qbt_set_wifi_coex(struct qbt *q, bool active) {
+     }
+ }
+ 
++/* HCI_LE_Remote_Connection_Parameter_Request, H4-stripped: [0x3E, 0x0B, 0x06, handle(2),
++ * Interval_Min(2), Interval_Max(2), Max_Latency(2), Timeout(2)]. Parameter bounds are those of
++ * Core Spec Vol 4 Part E 7.8.18. */
++#define QBT_LE_INTERVAL_MIN 0x0006u
++#define QBT_LE_INTERVAL_MAX 0x0C80u
++#define QBT_LE_LATENCY_MAX 0x01F3u
++#define QBT_LE_TIMEOUT_MIN 0x000Au
++#define QBT_LE_TIMEOUT_MAX 0x0C80u
++static uint16_t le_interval_floor(uint16_t min_interval) {
++    if (min_interval && min_interval < QBT_LE_INTERVAL_MIN) return QBT_LE_INTERVAL_MIN;
++    if (min_interval > QBT_LE_INTERVAL_MAX) return QBT_LE_INTERVAL_MAX;
++    return min_interval;
++}
++bool qbt_clamp_le_remote_conn_param_req(uint8_t *evt, size_t len, uint16_t min_interval) {
++    min_interval = le_interval_floor(min_interval);
++    if (!evt || !min_interval || len != 13u || evt[0] != 0x3e || evt[1] != 0x0b || evt[2] != 0x06)
++        return false;
++    uint32_t ivl_min = evt[5] | (uint32_t)evt[6] << 8, ivl_max = evt[7] | (uint32_t)evt[8] << 8;
++    uint32_t latency = evt[9] | (uint32_t)evt[10] << 8, timeout = evt[11] | (uint32_t)evt[12] << 8;
++    if (ivl_min < QBT_LE_INTERVAL_MIN || ivl_max < ivl_min || ivl_max > QBT_LE_INTERVAL_MAX ||
++        latency > QBT_LE_LATENCY_MAX || timeout < QBT_LE_TIMEOUT_MIN || timeout > QBT_LE_TIMEOUT_MAX) return false;
++    if (ivl_min >= min_interval) return false;
++    ivl_min = min_interval; if (ivl_max < ivl_min) ivl_max = ivl_min;
++    /* Vol 4 Part E 7.8.31: Timeout * 10 ms > (1 + Max_Latency) * Interval_Max * 2.5 ms, i.e.
++     * 4 * Timeout > (1 + latency) * Interval_Max. Raise the timeout; when no valid timeout covers
++     * the latency, keep 0x0C80 and the largest latency it does cover. */
++    if (4u * timeout <= (1u + latency) * ivl_max) {
++        timeout = (1u + latency) * ivl_max / 4u + 1u;
++        if (timeout < QBT_LE_TIMEOUT_MIN) timeout = QBT_LE_TIMEOUT_MIN;
++        if (timeout > QBT_LE_TIMEOUT_MAX) {
++            timeout = QBT_LE_TIMEOUT_MAX;
++            latency = (4u * QBT_LE_TIMEOUT_MAX - 1u) / ivl_max - 1u; /* at least 2: ivl_max <= 0x0C80 */
++        }
++    }
++    evt[5] = (uint8_t)ivl_min; evt[6] = (uint8_t)(ivl_min >> 8);
++    evt[7] = (uint8_t)ivl_max; evt[8] = (uint8_t)(ivl_max >> 8);
++    evt[9] = (uint8_t)latency; evt[10] = (uint8_t)(latency >> 8);
++    evt[11] = (uint8_t)timeout; evt[12] = (uint8_t)(timeout >> 8);
++    return true;
++}
++void qbt_set_le_conn_param_min_interval(struct qbt *q, uint16_t min_interval) {
++    if (q) q->le_conn_param_min_interval = le_interval_floor(min_interval);
++}
++
+ size_t qbt_transmit_capacity(const struct qbt *q) {
+     return q->service && q->info.state==2?QBT_TX_CAPACITY-q->tx_length-q->in_cmd_len:0;
+ }
+ void qbt_step(struct qbt *q) {
+     if (q->info.state == 3) return;
+-    (void)flush(q);
++    (void)flush(q); (void)flush_le_pending(q);
+     if (q->coex_pending_len && !q->command_length && !q->tx_frame.type && q->service && q->info.state == 2) {
+         memcpy(q->command, q->coex_pending, q->coex_pending_len);
+         q->command_length = q->coex_pending_len;
+@@ -497,6 +671,7 @@ void qbt_set_service(struct qbt *q, bool enabled) {
+         if(q->tx_frame.type){q->info.state=3;q->info.error=-ECANCELED;}
+         q->drop = true;
+         q->tx_head = q->tx_length = 0; q->forward_length = q->forward_offset = 0;
++        q->le_pending_count = 0; le_reset(q);
+         memset(&q->in_frame, 0, sizeof(q->in_frame));
+         q->in_cmd_len = 0;
+         q->coex_saved_len = 0;
+diff --git a/src/qbt_internal.h b/src/qbt_internal.h
+index d5a28a0..4fe555d 100644
+--- a/src/qbt_internal.h
++++ b/src/qbt_internal.h
+@@ -2,6 +2,7 @@
+ #ifndef QBT_INTERNAL_H
+ #define QBT_INTERNAL_H
+ #include "qbt.h"
++#include "qbt_ble_adv_fixup.h"
+ #ifdef KERNEL
+ #include <sys/errno.h>
+ #include <sys/systm.h>
+@@ -32,6 +33,12 @@ struct qbt {
+     uint8_t coex_saved_cmd[259]; unsigned coex_saved_len;
+     uint8_t coex_pending[259]; unsigned coex_pending_len;
+     uint16_t coex_swallow_opcode;
++    const qbt_stylus_adv_profile *stylus_adv_profiles;
++    unsigned stylus_adv_profile_count;
++    qbt_stylus_adv_target_fn stylus_adv_target;
++    void *stylus_adv_ctx;
++    qbt_stylus_adv_cache stylus_adv_cache;
++    uint16_t le_conn_param_min_interval;
+     uint8_t trace_command[258]; unsigned trace_command_length;
+     unsigned tx_head, tx_length;
+     bool service, ibs, rx_awake, clock_on;
+@@ -47,6 +54,12 @@ struct qbt {
+     uint8_t event[258]; unsigned event_length;
+     bool drop;
+     uint8_t forward[QBT_CHUNK]; unsigned forward_length, forward_offset;
++    /* Some WCN controllers omit LE Data Length Change / PHY Update Complete
++     * after a successful remote-features exchange. Keep synthetic events
++     * separate so backpressure cannot reorder them ahead of the real event. */
++    uint8_t le_pending[2][14], le_pending_length[2]; unsigned le_pending_count;
++    uint16_t le_handles[8]; uint8_t le_ready[8], le_features[8];
++    unsigned le_handle_count; bool le_features_valid;
+ };
+ int qbt_command(struct qbt *, uint16_t, const void *, unsigned, uint8_t,
+                 uint8_t *, size_t *);
+diff --git a/src/qbt_linux.c b/src/qbt_linux.c
+index 2f71f32..c46cdfd 100644
+--- a/src/qbt_linux.c
++++ b/src/qbt_linux.c
+@@ -93,7 +93,9 @@ int qbt_boot(struct qbt *q,uint32_t speed,const uint8_t address[6]) {
+     struct qbt *expected=NULL;
+     if(!__atomic_compare_exchange_n(&startup_owner,&expected,q,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return -EBUSY;
+     struct qbt_platform platform=q->ops;struct qbt_stats stats=q->stats;
+-    memset(q,0,sizeof(*q));q->ops=platform;q->stats=stats;q->stats.tlv_sent=q->stats.tlv_acks=0;q->clock_on=true;q->info.baud=115200;q->info.state=1;
++    uint16_t le_conn_param_min_interval=q->le_conn_param_min_interval; /* board policy outlives the reset */
++    memset(q,0,sizeof(*q));q->ops=platform;q->stats=stats;q->le_conn_param_min_interval=le_conn_param_min_interval;
++    q->stats.tlv_sent=q->stats.tlv_acks=0;q->clock_on=true;q->info.baud=115200;q->info.state=1;
+     struct hci_dev h={.q=q,.dev={.q=q}};struct qca_btsoc_version version;
+     int e=qca_read_soc_version(&h,&version,QCA_WCN7850);
+     if(!e) {
+diff --git a/tests/ble_adv_fixup_test.c b/tests/ble_adv_fixup_test.c
+new file mode 100644
+index 0000000..6c19a1e
+--- /dev/null
++++ b/tests/ble_adv_fixup_test.c
+@@ -0,0 +1,339 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Host ASan/UBSan test for opt-in, board-agnostic BLE Stylus ADV discoverability
++ * fixup (LE Meta Subevents 0x02 Legacy & 0x0D Extended), default-OFF guarantee,
++ * SCAN_RSP name-learning cache, and qbt_receive() split-chunk H4 integration. */
++#include "qbt_internal.h"
++#include "qbt_ble_adv_fixup.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int g_checks = 0;
++#define CHECK(cond)                                                               \
++  do {                                                                            \
++    g_checks++;                                                                   \
++    if (!(cond)) {                                                                \
++      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);             \
++      exit(1);                                                                    \
++    }                                                                             \
++  } while (0)
++
++static const uint8_t kPenMacLe[6] = { 0x01, 0x40, 0x03, 0x04, 0x05, 0x02 };
++static const uint8_t kRadioMacLe[6] = { 0x01, 0x70, 0x03, 0x04, 0x05, 0x02 };
++static const uint8_t kOtherMacLe[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
++
++static const qbt_stylus_adv_profile kTestProfiles[1] = {
++    {
++        .name = "Xiaomi Focus Pen",
++        .appearance = 0x03c2u,
++        .service_uuid16 = 0x1812u,
++        .flags = 0x06u,
++        .addr_type = QBT_STYLUS_ADDR_TYPE_ANY,
++        .match_oui = {0u, 0u, 0u},
++        .match_name = "Xiaomi Focus Pen",
++    },
++};
++
++static void test_legacy_02_adv_ind_and_scan_rsp(void) {
++  uint8_t in[64];
++  const uint8_t raw_ad[6] = { 0x05, 0xff, 0x8f, 0x03, 0x01, 0x02 };
++  in[0] = 0x3e;
++  in[1] = (uint8_t)(2 + 10 + sizeof(raw_ad));
++  in[2] = 0x02;
++  in[3] = 0x01;
++  in[4] = 0x00;
++  in[5] = 0x00;
++  memcpy(in + 6, kPenMacLe, 6);
++  in[12] = (uint8_t)sizeof(raw_ad);
++  memcpy(in + 13, raw_ad, sizeof(raw_ad));
++  in[13 + sizeof(raw_ad)] = (uint8_t)0xc4;
++  const unsigned in_len = 2u + in[1];
++
++  qbt_stylus_adv_target target = { .has_mac = true, .profile_idx = 0 };
++  memcpy(target.mac_le, kPenMacLe, 6);
++
++  uint8_t out[260];
++  unsigned out_len = 0;
++
++  /* NULL/0 profiles must never rewrite anything. */
++  CHECK(!qbt_ble_adv_fixup_event(in, in_len, out, sizeof(out), NULL, 0, &target, NULL, &out_len));
++
++  CHECK(qbt_ble_adv_fixup_event(in, in_len, out, sizeof(out), kTestProfiles, 1, &target, NULL, &out_len));
++  CHECK(out[0] == 0x3e && out[2] == 0x02 && out[3] == 0x01);
++  CHECK(out[1] + 2u == out_len);
++  CHECK(out[4] == 0x00 && out[5] == 0x00);
++  CHECK(memcmp(out + 6, kPenMacLe, 6) == 0);
++  CHECK(out[12] == 29u);
++  const uint8_t expected_ad[29] = {
++      0x02, 0x01, 0x06,
++      0x03, 0x03, 0x12, 0x18,
++      0x03, 0x19, 0xc2, 0x03,
++      0x11, 0x09, 'X','i','a','o','m','i',' ','F','o','c','u','s',' ','P','e','n'
++  };
++  CHECK(memcmp(out + 13, expected_ad, sizeof(expected_ad)) == 0);
++  CHECK(out[13 + 29] == 0xc4u);
++
++  /* SCAN_RSP (0x04) */
++  in[4] = 0x04;
++  CHECK(qbt_ble_adv_fixup_event(in, in_len, out, sizeof(out), kTestProfiles, 1, &target, NULL, &out_len));
++  CHECK(out[4] == 0x04 && out[12] == 26u);
++  CHECK(out[13] == 0x11 && out[14] == 0x09);
++  CHECK(out[13 + 26] == 0xc4u);
++
++  /* Non-connectable ADV_NONCONN_IND (0x03) ignored */
++  in[4] = 0x03;
++  CHECK(!qbt_ble_adv_fixup_event(in, in_len, out, sizeof(out), kTestProfiles, 1, &target, NULL, &out_len));
++
++  /* Unrelated MAC ignored */
++  in[4] = 0x00;
++  memcpy(in + 6, kOtherMacLe, 6);
++  CHECK(!qbt_ble_adv_fixup_event(in, in_len, out, sizeof(out), kTestProfiles, 1, &target, NULL, &out_len));
++}
++
++static void test_extended_0d_multi_report(void) {
++  uint8_t in[128];
++  memset(in, 0, sizeof(in));
++  in[0] = 0x3e;
++  in[2] = 0x0d;
++  in[3] = 0x02;
++
++  unsigned off = 4;
++  in[off + 0] = 0x13; in[off + 1] = 0x00;
++  in[off + 2] = 0x01;
++  memcpy(in + off + 3, kOtherMacLe, 6);
++  in[off + 13] = 0xd0;
++  in[off + 23] = 4;
++  in[off + 24] = 0x03; in[off + 25] = 0x09; in[off + 26] = 'O'; in[off + 27] = 'K';
++  off += 28;
++
++  in[off + 0] = 0x13; in[off + 1] = 0x00;
++  in[off + 2] = 0x00;
++  memcpy(in + off + 3, kPenMacLe, 6);
++  in[off + 9] = 0x01;
++  in[off + 13] = 0xba;
++  in[off + 23] = 3;
++  in[off + 24] = 0x02; in[off + 25] = 0xff; in[off + 26] = 0x99;
++  off += 27;
++
++  in[1] = (uint8_t)(off - 2u);
++
++  qbt_stylus_adv_target target = { .has_mac = true, .profile_idx = 0 };
++  memcpy(target.mac_le, kPenMacLe, 6);
++
++  uint8_t out[260];
++  unsigned out_len = 0;
++  CHECK(qbt_ble_adv_fixup_event(in, off, out, sizeof(out), kTestProfiles, 1, &target, NULL, &out_len));
++  CHECK(out[0] == 0x3e && out[2] == 0x0d && out[3] == 0x02);
++  CHECK(out[1] + 2u == out_len);
++  CHECK(memcmp(out + 4, in + 4, 28) == 0);
++  const unsigned r1 = 4u + 28u;
++  CHECK(memcmp(out + r1, in + r1, 23) == 0);
++  CHECK(out[r1 + 23] == 29u);
++  CHECK(out[r1 + 24] == 0x02 && out[r1 + 25] == 0x01 && out[r1 + 26] == 0x06);
++  CHECK(out_len == r1 + 24u + 29u);
++}
++
++static void test_scan_rsp_learning_and_truncation(void) {
++  const qbt_stylus_adv_profile custom_profiles[2] = {
++      kTestProfiles[0],
++      {
++          .name = "Xiaomi Focus Pen Pro Gen 3 LongName",
++          .appearance = 0x03c2u,
++          .service_uuid16 = 0x1812u,
++          .flags = 0x06u,
++          .addr_type = 0x00u,
++          .match_oui = { 0x02, 0x05, 0x04 },
++          .match_name = "MI_PEN_V3",
++      },
++  };
++
++  const uint8_t raw_ad[11] = { 0x0a, 0x09, 'M','I','_','P','E','N','_','V','3' };
++  uint8_t in[64];
++  in[0] = 0x3e;
++  in[1] = (uint8_t)(2 + 10 + sizeof(raw_ad));
++  in[2] = 0x02; in[3] = 0x01; in[4] = 0x00; in[5] = 0x00;
++  memcpy(in + 6, kPenMacLe, 6);
++  in[12] = (uint8_t)sizeof(raw_ad);
++  memcpy(in + 13, raw_ad, sizeof(raw_ad));
++  in[13 + sizeof(raw_ad)] = 0xc0;
++
++  qbt_stylus_adv_target no_dock = { .has_mac = false };
++  qbt_stylus_adv_cache cache;
++  memset(&cache, 0, sizeof(cache));
++  uint8_t out[260];
++  unsigned out_len = 0;
++  CHECK(qbt_ble_adv_fixup_event(in, 2u + in[1], out, sizeof(out),
++                                custom_profiles, 2, &no_dock, &cache, &out_len));
++  CHECK(out[12] == 31u);
++  CHECK(out[13 + 11] == 19u && out[13 + 12] == 0x08u);
++  CHECK(memcmp(out + 13 + 13, "Xiaomi Focus Pen P", 18) == 0);
++
++  /* SCAN_RSP name match learns radio MAC, then subsequent nameless ADV_IND rewrites. */
++  qbt_stylus_adv_cache pen_cache;
++  memset(&pen_cache, 0, sizeof(pen_cache));
++  const uint8_t scan_rsp_ad[18] = {
++      0x11, 0x09, 'X','i','a','o','m','i',' ','F','o','c','u','s',' ','P','e','n'
++  };
++  uint8_t sr[64];
++  sr[0] = 0x3e; sr[1] = (uint8_t)(2 + 10 + sizeof(scan_rsp_ad));
++  sr[2] = 0x02; sr[3] = 0x01; sr[4] = 0x04; sr[5] = 0x00;
++  memcpy(sr + 6, kRadioMacLe, 6);
++  sr[12] = (uint8_t)sizeof(scan_rsp_ad);
++  memcpy(sr + 13, scan_rsp_ad, sizeof(scan_rsp_ad));
++  sr[13 + sizeof(scan_rsp_ad)] = 0xd6;
++  CHECK(qbt_ble_adv_fixup_event(sr, 2u + sr[1], out, sizeof(out),
++                                kTestProfiles, 1, &no_dock, &pen_cache, &out_len));
++  CHECK(out[12] == 26u);
++
++  uint8_t adv[32];
++  adv[0] = 0x3e; adv[1] = 12; adv[2] = 0x02; adv[3] = 0x01;
++  adv[4] = 0x00; adv[5] = 0x00;
++  memcpy(adv + 6, kRadioMacLe, 6);
++  adv[12] = 0; adv[13] = 0xd6;
++  CHECK(qbt_ble_adv_fixup_event(adv, 14u, out, sizeof(out),
++                                kTestProfiles, 1, &no_dock, &pen_cache, &out_len));
++  CHECK(out[12] == 29u && out[13] == 0x02 && out[14] == 0x01 && out[15] == 0x06);
++
++  /* A random address must not reuse a public-address cache entry. */
++  adv[5] = 1u;
++  CHECK(!qbt_ble_adv_fixup_event(adv, 14u, out, sizeof(out),
++                                 kTestProfiles, 1, &no_dock, &pen_cache, &out_len));
++
++  /* Malformed truncated event fails safely. */
++  CHECK(!qbt_ble_adv_fixup_event(in, 8u, out, sizeof(out),
++                                 custom_profiles, 2, &no_dock, &cache, &out_len));
++}
++
++struct MockCtx {
++  uint64_t time_ns;
++  uint8_t rx_buf[2048];
++  size_t rx_len;
++  bool pen_known;
++};
++static void *m_alloc(void *c, size_t n) { (void)c; return calloc(1, n); }
++static void m_free(void *c, void *p, size_t n) { (void)c; (void)n; free(p); }
++static uint64_t m_now(void *c) { return ((struct MockCtx *)c)->time_ns; }
++static size_t m_uart_write(void *c, const uint8_t *p, size_t n) { (void)c; (void)p; return n; }
++static bool m_uart_drained(void *c) { (void)c; return true; }
++static int m_uart_speed(void *c, uint32_t b) { (void)c; (void)b; return 0; }
++static int m_uart_flow(void *c, bool e) { (void)c; (void)e; return 0; }
++static int m_clock(void *c, bool e) { (void)c; (void)e; return 0; }
++static void m_pump(void *c) { (void)c; }
++static void m_wait(void *c, uint64_t t) { ((struct MockCtx *)c)->time_ns = t; }
++static size_t m_receive(void *c, const uint8_t *p, size_t n) {
++  struct MockCtx *m = (struct MockCtx *)c;
++  if (m->rx_len + n > sizeof(m->rx_buf)) return 0;
++  memcpy(m->rx_buf + m->rx_len, p, n);
++  m->rx_len += n;
++  return n;
++}
++static int m_fw_get(void *c, const char *n, const uint8_t **d, size_t *s) {
++  (void)c; (void)n; (void)d; (void)s; return -ENOENT;
++}
++static void m_fw_put(void *c, const uint8_t *d, size_t s) { (void)c; (void)d; (void)s; }
++
++static int mock_stylus_target(void *ctx, uint8_t mac_le[6], uint32_t *profile_idx) {
++  struct MockCtx *m = (struct MockCtx *)ctx;
++  if (!m->pen_known) return 0;
++  memcpy(mac_le, kPenMacLe, 6);
++  *profile_idx = 0;
++  return 1;
++}
++
++static void test_qbt_default_off_and_opt_in(void) {
++  struct MockCtx ctx;
++  memset(&ctx, 0, sizeof(ctx));
++  ctx.pen_known = true;
++
++  struct qbt_platform plat = {
++      .context = &ctx,
++      .allocate = m_alloc, .release = m_free, .now_ns = m_now,
++      .uart_write = m_uart_write, .uart_drained = m_uart_drained,
++      .uart_speed = m_uart_speed, .uart_flow = m_uart_flow,
++      .clock = m_clock, .pump = m_pump, .wait_until = m_wait,
++      .receive = m_receive, .firmware_get = m_fw_get, .firmware_put = m_fw_put,
++  };
++  struct qbt *q = qbt_create(&plat);
++  CHECK(q != NULL);
++  q->info.state = 2;
++  qbt_set_service(q, true);
++
++  uint8_t h4[40];
++  memset(h4, 0, sizeof(h4));
++  h4[0] = 0x04; h4[1] = 0x3e; h4[2] = 2u + 24u + 2u;
++  h4[3] = 0x0d; h4[4] = 0x01;
++  h4[5] = 0x13; h4[6] = 0x00; h4[7] = 0x00;
++  memcpy(h4 + 8, kPenMacLe, 6);
++  h4[28] = 2u; h4[29] = 0x01; h4[30] = 0xff;
++  const size_t total = 31u;
++
++  /* 1. Default OFF: without qbt_set_stylus_adv_config(), packet passes verbatim. */
++  CHECK(qbt_receive(q, h4, total) == total);
++  CHECK(ctx.rx_len == total && memcmp(ctx.rx_buf, h4, total) == 0);
++  struct qbt_stats st;
++  qbt_get_stats(q, &st);
++  CHECK(st.stylus_adv_rewrites == 0u);
++
++  /* 2. Opt-in enabled: split-chunk H4 stream rewrites matching report. */
++  ctx.rx_len = 0;
++  qbt_set_stylus_adv_config(q, kTestProfiles, 1u, mock_stylus_target, &ctx);
++  for (size_t off = 0; off < total; off += 3u) {
++    size_t chunk = total - off < 3u ? total - off : 3u;
++    CHECK(qbt_receive(q, h4 + off, chunk) == chunk);
++  }
++  CHECK(ctx.rx_len == 1u + 2u + 2u + 24u + 29u);
++  CHECK(ctx.rx_buf[0] == 0x04 && ctx.rx_buf[1] == 0x3e);
++  CHECK(ctx.rx_buf[2] == 2u + 24u + 29u);
++  CHECK(ctx.rx_buf[28] == 29u);
++  CHECK(ctx.rx_buf[29] == 0x02 && ctx.rx_buf[30] == 0x01 && ctx.rx_buf[31] == 0x06);
++
++  qbt_get_stats(q, &st);
++  CHECK(st.stylus_adv_rewrites == 1u);
++  CHECK(st.discovery.le_extended_reports == 2u);
++
++  /* 3. ACL packet (0x02) passes through untouched. */
++  ctx.rx_len = 0;
++  const uint8_t acl[8] = { 0x02, 0x40, 0x20, 0x03, 0x00, 0xaa, 0xbb, 0xcc };
++  CHECK(qbt_receive(q, acl, sizeof(acl)) == sizeof(acl));
++  CHECK(ctx.rx_len == sizeof(acl) && memcmp(ctx.rx_buf, acl, sizeof(acl)) == 0);
++
++  qbt_destroy(q);
++}
++
++static void test_name_length_and_anonymous_addresses(void) {
++  char name[256];
++  uint8_t out[300];
++  memset(name, 'p', sizeof(name));
++  name[255] = 0;
++  qbt_stylus_adv_profile p = {.name = name, .addr_type = QBT_STYLUS_ADDR_TYPE_ANY};
++  CHECK(qbt_adv_build_payload(&p, true, out, sizeof(out)) == 256u);
++  CHECK(out[0] == 255u && out[1] == 0x08u && !memcmp(out + 2, name, 254));
++  name[254] = 0;
++  CHECK(qbt_adv_build_payload(&p, true, out, sizeof(out)) == 256u);
++  CHECK(out[0] == 255u && out[1] == 0x09u);
++
++  qbt_stylus_adv_cache cache = {0};
++  qbt_stylus_adv_target target = {.has_mac = true};
++  memcpy(target.mac_le, kPenMacLe, 6);
++  CHECK(!qbt_adv_match_profile(&p, 1, &target, &cache, 0xffu, kPenMacLe, NULL, 0));
++  CHECK(qbt_adv_match_profile(&p, 1, &target, &cache, 0, kPenMacLe, NULL, 0) == &p);
++  p.match_oui[0] = 2; p.match_oui[1] = 5; p.match_oui[2] = 4;
++  CHECK(!qbt_adv_match_profile(&p, 1, NULL, &cache, 0xffu, kPenMacLe, NULL, 0));
++  CHECK(qbt_adv_match_profile(&p, 1, NULL, &cache, 1, kPenMacLe, NULL, 0) == &p);
++  const uint8_t ad[] = {2, 0x09, 'P'};
++  p.match_name = "P";
++  CHECK(!qbt_adv_match_profile(&p, 1, NULL, &cache, 0xffu, kPenMacLe, ad, sizeof(ad)));
++  memset(p.match_oui, 0, sizeof(p.match_oui));
++  CHECK(qbt_adv_match_profile(&p, 1, NULL, &cache, 0xffu, kPenMacLe, ad, sizeof(ad)) == &p);
++  CHECK(!qbt_adv_match_profile(&p, 1, NULL, &cache, 0xffu, kPenMacLe, NULL, 0));
++}
++
++int main(void) {
++  test_name_length_and_anonymous_addresses();
++  test_legacy_02_adv_ind_and_scan_rsp();
++  test_extended_0d_multi_report();
++  test_scan_rsp_learning_and_truncation();
++  test_qbt_default_off_and_opt_in();
++  printf("PASS ble_adv_fixup_test (%d checks)\n", g_checks);
++  return 0;
++}
+diff --git a/tests/le_conn_param_test.c b/tests/le_conn_param_test.c
+new file mode 100644
+index 0000000..8c77906
+--- /dev/null
++++ b/tests/le_conn_param_test.c
+@@ -0,0 +1,385 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Host ASan/UBSan test for the opt-in floor on HCI_LE_Remote_Connection_Parameter_Request
++ * (0x3E/0x06) intervals: pure clamping, Core Spec bounds, the supervision timeout invariant
++ * and the qbt_receive() forward path. Controller and host are simulated on the build host;
++ * nothing here observes target hardware and no frame carries a device identity. */
++#include "qbt_internal.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int g_checks = 0;
++#define CHECK(cond)                                                               \
++  do {                                                                            \
++    g_checks++;                                                                   \
++    if (!(cond)) {                                                                \
++      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);             \
++      exit(1);                                                                    \
++    }                                                                             \
++  } while (0)
++
++struct MockUart {
++  uint64_t time_ns;
++  uint8_t tx_buf[4096];
++  size_t tx_len;
++  uint8_t rx_buf[4096];
++  size_t rx_len;
++};
++
++static void *m_alloc(void *ctx, size_t n) { (void)ctx; return calloc(1, n); }
++static void m_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
++static uint64_t m_now(void *ctx) { return ((struct MockUart *)ctx)->time_ns; }
++static size_t m_uart_write(void *ctx, const uint8_t *p, size_t n) {
++  struct MockUart *u = (struct MockUart *)ctx;
++  if (u->tx_len + n > sizeof(u->tx_buf)) return 0;
++  memcpy(u->tx_buf + u->tx_len, p, n);
++  u->tx_len += n;
++  return n;
++}
++static bool m_uart_drained(void *ctx) { (void)ctx; return true; }
++static int m_uart_speed(void *ctx, uint32_t b) { (void)ctx; (void)b; return 0; }
++static int m_uart_flow(void *ctx, bool en) { (void)ctx; (void)en; return 0; }
++static int m_clock(void *ctx, bool en) { (void)ctx; (void)en; return 0; }
++static void m_pump(void *ctx) { (void)ctx; }
++static void m_wait(void *ctx, uint64_t t) { ((struct MockUart *)ctx)->time_ns = t; }
++static size_t m_receive(void *ctx, const uint8_t *p, size_t n) {
++  struct MockUart *u = (struct MockUart *)ctx;
++  if (u->rx_len + n > sizeof(u->rx_buf)) return 0;
++  memcpy(u->rx_buf + u->rx_len, p, n);
++  u->rx_len += n;
++  return n;
++}
++static int m_fw_get(void *ctx, const char *name, const uint8_t **d, size_t *s) {
++  (void)ctx; (void)name; (void)d; (void)s; return -ENOENT;
++}
++static void m_fw_put(void *ctx, const uint8_t *d, size_t s) { (void)ctx; (void)d; (void)s; }
++
++static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
++static void wr16(uint8_t *p, unsigned v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
++
++/* H4-stripped HCI_LE_Remote_Connection_Parameter_Request:
++ * [0x3E, 0x0B, 0x06, handle(2), Interval_Min(2), Interval_Max(2), Max_Latency(2), Timeout(2)].
++ * The 13-byte buffer is exact so that ASan flags any read past the event. */
++static void build_request(uint8_t *e, unsigned handle, unsigned ivl_min, unsigned ivl_max,
++                          unsigned latency, unsigned timeout) {
++  memset(e, 0, 13);
++  e[0] = 0x3e; e[1] = 0x0b; e[2] = 0x06;
++  wr16(e + 3, handle); wr16(e + 5, ivl_min); wr16(e + 7, ivl_max);
++  wr16(e + 9, latency); wr16(e + 11, timeout);
++}
++/* Vol 4 Part E 7.8.31: 4 * Timeout > (1 + Max_Latency) * Interval_Max. Returns the margin, which
++ * must stay positive for a rewritten request. */
++static unsigned margin(const uint8_t *e) { return 4u * rd16(e + 11) - (1u + rd16(e + 9)) * rd16(e + 7); }
++static struct qbt *ready_core(struct MockUart *u) {
++  memset(u, 0, sizeof(*u));
++  struct qbt_platform ops = {
++    u, m_alloc, m_free, m_now, m_uart_write, m_uart_drained,
++    m_uart_speed, m_uart_flow, m_clock, m_pump, m_wait, m_receive,
++    m_fw_get, m_fw_put, NULL, NULL
++  };
++  struct qbt *q = qbt_create(&ops);
++  CHECK(q != NULL);
++  q->info.state = 2; /* ready */
++  qbt_set_service(q, true);
++  return q;
++}
++
++/* (a) 0 disables; floors 1..5 sanitize to 0x0006, which no valid request undercuts. */
++static void test_disabled_and_sanitize_low(void) {
++  uint8_t e[13], orig[13];
++  build_request(e, 0x0001, 6, 8, 5, 500);
++  memcpy(orig, e, sizeof(e));
++  CHECK(!qbt_clamp_le_remote_conn_param_req(e, 13, 0));
++  CHECK(!memcmp(e, orig, sizeof(e)));
++  for (unsigned f = 1; f <= 5; f++) {
++    CHECK(!qbt_clamp_le_remote_conn_param_req(e, 13, (uint16_t)f));
++    CHECK(!memcmp(e, orig, sizeof(e)));
++  }
++  CHECK(!qbt_clamp_le_remote_conn_param_req(NULL, 13, 12));
++  CHECK(!qbt_clamp_le_remote_conn_param_req(NULL, 13, 0));
++}
++
++/* (b) The 7.5-10 ms request of the deadlock: 6..8 becomes 12..12, latency and timeout stay. */
++static void test_below_floor(void) {
++  uint8_t e[13];
++  build_request(e, 0x0abc, 6, 8, 5, 500);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(e[0] == 0x3e && e[1] == 0x0b && e[2] == 0x06);
++  CHECK(rd16(e + 3) == 0x0abc); /* Connection_Handle untouched */
++  CHECK(rd16(e + 5) == 12 && rd16(e + 7) == 12);
++  CHECK(rd16(e + 9) == 5 && rd16(e + 11) == 500);
++  CHECK(margin(e) == 2000u - 6u * 12u);
++  /* Re-applying the floor changes nothing further. */
++  CHECK(!qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 5) == 12 && rd16(e + 7) == 12);
++}
++
++/* (c) Only the minimum moves when the maximum already reaches the floor. */
++static void test_partially_below_floor(void) {
++  uint8_t e[13];
++  build_request(e, 1, 8, 16, 0, 100);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 5) == 12 && rd16(e + 7) == 16);
++  CHECK(rd16(e + 9) == 0 && rd16(e + 11) == 100);
++  build_request(e, 1, 6, 12, 0, 100);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 5) == 12 && rd16(e + 7) == 12);
++}
++
++/* (d) Requests at or above the floor are untouched, even when their timeout is not our business. */
++static void test_at_or_above_floor(void) {
++  const unsigned cases[][4] = { {12, 12, 0, 500}, {76, 84, 1, 500}, {13, 84, 499, 10}, {6, 8, 0, 10} };
++  const uint16_t floors[] = { 12, 12, 12, 6 };
++  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
++    uint8_t e[13], orig[13];
++    build_request(e, 1, cases[i][0], cases[i][1], cases[i][2], cases[i][3]);
++    memcpy(orig, e, sizeof(e));
++    CHECK(!qbt_clamp_le_remote_conn_param_req(e, 13, floors[i]));
++    CHECK(!memcmp(e, orig, sizeof(e)));
++  }
++}
++
++/* (e) A timeout too short for the raised interval is raised just enough. */
++static void test_tiny_timeout(void) {
++  uint8_t e[13];
++  build_request(e, 1, 6, 8, 10, 10);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 5) == 12 && rd16(e + 7) == 12 && rd16(e + 9) == 10);
++  CHECK(rd16(e + 11) == 34); /* (1 + 10) * 12 / 4 + 1 */
++  CHECK(margin(e) == 4);
++  /* A timeout that already satisfies the invariant is left alone, even at the 0x000A minimum. */
++  build_request(e, 1, 6, 8, 0, 10);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 9) == 0 && rd16(e + 11) == 0x000a);
++  CHECK(margin(e) == 40u - 12u);
++  build_request(e, 1, 6, 8, 3, 10);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 11) == 13 && margin(e) == 4);
++  /* Equality does not satisfy the strict invariant: 4 * 10 == (1 + 1) * 20 needs 11. */
++  build_request(e, 1, 6, 20, 1, 10);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 5) == 12 && rd16(e + 7) == 20 && rd16(e + 9) == 1 && rd16(e + 11) == 11);
++  CHECK(margin(e) == 4);
++}
++
++/* (f) No valid timeout covers latency 0x01F3 at Interval_Max 0x0C80: keep 0x0C80 and the largest
++ * latency it does cover. */
++static void test_extreme_latency_high_floor(void) {
++  uint8_t e[13];
++  build_request(e, 1, 6, 8, 0x01f3, 500);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 0x0c80));
++  CHECK(rd16(e + 5) == 0x0c80 && rd16(e + 7) == 0x0c80 && rd16(e + 11) == 0x0c80);
++  CHECK(rd16(e + 9) == 2); /* 3 * 0x0C80 < 4 * 0x0C80; 4 * 0x0C80 is not */
++  CHECK(margin(e) == 0x0c80);
++  CHECK(4u * 0x0c80u <= (2u + rd16(e + 9)) * rd16(e + 7)); /* one more latency would violate */
++  /* An already maximal timeout still needs the latency reduced. */
++  build_request(e, 1, 6, 8, 0x01f3, 0x0c80);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 0x0c80));
++  CHECK(rd16(e + 9) == 2 && rd16(e + 11) == 0x0c80);
++  /* A smaller Interval_Max keeps more of the latency: 7 * 1600 < 12800; 8 * 1600 is not. */
++  build_request(e, 1, 6, 1600, 0x01f3, 500);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 1600));
++  CHECK(rd16(e + 5) == 1600 && rd16(e + 7) == 1600);
++  CHECK(rd16(e + 9) == 6 && rd16(e + 11) == 0x0c80);
++  CHECK(margin(e) == 12800u - 7u * 1600u);
++  /* The latency survives whenever a valid timeout can cover it. */
++  build_request(e, 1, 6, 8, 0x01f3, 500);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 5) == 12 && rd16(e + 7) == 12 && rd16(e + 9) == 0x01f3 && rd16(e + 11) == 1501);
++  CHECK(margin(e) == 4);
++}
++
++/* (g) Floors above 0x0C80 sanitize to 0x0C80; the setter sanitizes the same way and tolerates NULL. */
++static void test_sanitize_high_and_setter(void) {
++  const uint16_t high[] = { 0x0c81, 0xffff };
++  for (size_t i = 0; i < sizeof(high) / sizeof(high[0]); i++) {
++    uint8_t e[13];
++    build_request(e, 1, 76, 84, 1, 500);
++    CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, high[i]));
++    CHECK(rd16(e + 5) == 0x0c80 && rd16(e + 7) == 0x0c80 && rd16(e + 9) == 1 && rd16(e + 11) == 1601);
++    CHECK(margin(e) == 4);
++  }
++  struct MockUart u;
++  struct qbt *q = ready_core(&u);
++  CHECK(q->le_conn_param_min_interval == 0); /* default off */
++  qbt_set_le_conn_param_min_interval(q, 3);
++  CHECK(q->le_conn_param_min_interval == 6);
++  qbt_set_le_conn_param_min_interval(q, 0xffff);
++  CHECK(q->le_conn_param_min_interval == 0x0c80);
++  qbt_set_le_conn_param_min_interval(q, 12);
++  CHECK(q->le_conn_param_min_interval == 12);
++  qbt_set_le_conn_param_min_interval(q, 0);
++  CHECK(q->le_conn_param_min_interval == 0);
++  CHECK(q->stats.le_conn_param_clamps == 0); /* configuring never counts as a clamp */
++  qbt_set_le_conn_param_min_interval(NULL, 12); /* safe no-op */
++  qbt_destroy(q);
++}
++
++/* (h) Anything that is not a well-formed request is left alone. */
++static void test_malformed(void) {
++  uint8_t base[13], e[13], orig[13];
++  build_request(base, 1, 6, 8, 5, 500);
++
++  const size_t lens[] = { 0, 1, 12, 14, 255 };
++  for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
++    memcpy(e, base, sizeof(e));
++    CHECK(!qbt_clamp_le_remote_conn_param_req(e, lens[i], 12));
++    CHECK(!memcmp(e, base, sizeof(e)));
++  }
++
++  /* Other event codes, a wrong Parameter_Total_Length and other LE subevents. */
++  const struct { unsigned at, value; } header[] = {
++    { 0, 0x0e }, { 0, 0x3f },
++    { 1, 0x0a }, { 1, 0x0c },
++    { 2, 0x03 }, { 2, 0x04 }, { 2, 0x0c }, { 2, 0x0d },
++  };
++  for (size_t i = 0; i < sizeof(header) / sizeof(header[0]); i++) {
++    memcpy(e, base, sizeof(e)); e[header[i].at] = (uint8_t)header[i].value;
++    memcpy(orig, e, sizeof(e));
++    CHECK(!qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++    CHECK(!memcmp(e, orig, sizeof(e)));
++  }
++
++  /* Core Spec bounds on every field. */
++  const struct { unsigned at, value; } bounds[] = {
++    { 5, 0 }, { 5, 5 },             /* Interval_Min < 0x0006 */
++    { 7, 0x0c81 }, { 7, 0xffff },   /* Interval_Max > 0x0C80 */
++    { 9, 0x01f4 }, { 9, 0xffff },   /* Max_Latency > 0x01F3 */
++    { 11, 0 }, { 11, 9 },           /* Timeout < 0x000A */
++    { 11, 0x0c81 }, { 11, 0xffff }, /* Timeout > 0x0C80 */
++  };
++  for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
++    memcpy(e, base, sizeof(e)); wr16(e + bounds[i].at, bounds[i].value);
++    memcpy(orig, e, sizeof(e));
++    CHECK(!qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++    CHECK(!memcmp(e, orig, sizeof(e)));
++  }
++
++  /* Interval_Min above Interval_Max: below the floor (8 over 6, 6 over 5) so the clamp itself
++   * would fire, and above it. */
++  const unsigned inverted[][2] = { {8, 6}, {6, 5}, {16, 8}, {76, 40} };
++  for (size_t i = 0; i < sizeof(inverted) / sizeof(inverted[0]); i++) {
++    build_request(e, 1, inverted[i][0], inverted[i][1], 5, 500);
++    memcpy(orig, e, sizeof(e));
++    CHECK(!qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++    CHECK(!memcmp(e, orig, sizeof(e)));
++  }
++
++  /* Interval_Max at its limit is valid and stays; latency and timeout follow instead. */
++  build_request(e, 1, 6, 0x0c80, 5, 500);
++  CHECK(qbt_clamp_le_remote_conn_param_req(e, 13, 12));
++  CHECK(rd16(e + 5) == 12 && rd16(e + 7) == 0x0c80);
++  CHECK(rd16(e + 9) == 2 && rd16(e + 11) == 0x0c80);
++  CHECK(margin(e) == 0x0c80);
++}
++
++/* (i) The full H4 receive path: the host receives the rewritten request, the counter follows the
++ * floor, and unrelated traffic stays byte-for-byte identical. */
++static void test_receive_forward_path(void) {
++  struct MockUart u;
++  struct qbt *q = ready_core(&u);
++  struct qbt_stats stats;
++  /* The controller asks for 7.5-10 ms, latency 5, 5 s supervision timeout on handle 1. */
++  const uint8_t h4_request[14] = { 0x04, 0x3e, 0x0b, 0x06, 0x01, 0x00, 6, 0, 8, 0, 5, 0, 0xf4, 0x01 };
++  const uint8_t h4_clamped[14] = { 0x04, 0x3e, 0x0b, 0x06, 0x01, 0x00, 12, 0, 12, 0, 5, 0, 0xf4, 0x01 };
++
++  /* Default: off. The request reaches the host exactly as sent and nothing is counted. */
++  CHECK(qbt_receive(q, h4_request, sizeof(h4_request)) == sizeof(h4_request));
++  CHECK(u.rx_len == sizeof(h4_request) && !memcmp(u.rx_buf, h4_request, sizeof(h4_request)));
++  qbt_get_stats(q, &stats);
++  CHECK(stats.le_conn_param_clamps == 0);
++
++  qbt_set_le_conn_param_min_interval(q, 12);
++  u.rx_len = 0;
++  CHECK(qbt_receive(q, h4_request, sizeof(h4_request)) == sizeof(h4_request));
++  CHECK(u.rx_len == sizeof(h4_clamped) && !memcmp(u.rx_buf, h4_clamped, sizeof(h4_clamped)));
++  qbt_get_stats(q, &stats);
++  CHECK(stats.le_conn_param_clamps == 1 && q->stats.le_conn_param_clamps == 1);
++  /* The parser's own copy keeps the controller's bytes for tracing. */
++  CHECK(q->event_length == 13 && !memcmp(q->event, h4_request + 1, 13));
++  CHECK(rd16(q->event + 5) == 6 && rd16(q->event + 7) == 8);
++
++  /* H4 delivery split one byte per call. */
++  u.rx_len = 0;
++  for (size_t i = 0; i < sizeof(h4_request); i++) CHECK(qbt_receive(q, h4_request + i, 1) == 1);
++  CHECK(u.rx_len == sizeof(h4_clamped) && !memcmp(u.rx_buf, h4_clamped, sizeof(h4_clamped)));
++  CHECK(q->stats.le_conn_param_clamps == 2);
++
++  /* Two requests in one read. */
++  uint8_t pair[2 * sizeof(h4_request)], expected[2 * sizeof(h4_clamped)];
++  memcpy(pair, h4_request, sizeof(h4_request));
++  memcpy(pair + sizeof(h4_request), h4_request, sizeof(h4_request));
++  memcpy(expected, h4_clamped, sizeof(h4_clamped));
++  memcpy(expected + sizeof(h4_clamped), h4_clamped, sizeof(h4_clamped));
++  u.rx_len = 0;
++  CHECK(qbt_receive(q, pair, sizeof(pair)) == sizeof(pair));
++  CHECK(u.rx_len == sizeof(expected) && !memcmp(u.rx_buf, expected, sizeof(expected)));
++  CHECK(q->stats.le_conn_param_clamps == 4);
++
++  /* Unrelated traffic while the floor is on: Command Complete for the host's 0x2020 reply, an LE
++   * Advertising Report (zero address), LE Connection Update Complete, a 13-byte LE event with the
++   * same Parameter_Total_Length but another subevent, and an ACL packet. */
++  const uint8_t command_complete[7] = { 0x04, 0x0e, 0x04, 0x01, 0x20, 0x20, 0x00 };
++  const uint8_t advertising_report[15] = { 0x04, 0x3e, 0x0c, 0x02, 0x01, 0x00, 0x00, 0x00,
++                                           0, 0, 0, 0, 0, 0, 0 };
++  const uint8_t connection_update[13] = { 0x04, 0x3e, 0x0a, 0x03, 0x00, 0x01, 0x00, 12, 0, 0, 0, 0xf4, 0x01 };
++  const uint8_t other_subevent[14] = { 0x04, 0x3e, 0x0b, 0x04, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0 };
++  const uint8_t acl[9] = { 0x02, 0x01, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03, 0x04 };
++  const uint8_t *const untouched[] = { command_complete, advertising_report, connection_update,
++                                       other_subevent, acl };
++  const size_t lengths[] = { sizeof(command_complete), sizeof(advertising_report),
++                             sizeof(connection_update), sizeof(other_subevent), sizeof(acl) };
++  for (size_t i = 0; i < sizeof(untouched) / sizeof(untouched[0]); i++) {
++    u.rx_len = 0;
++    CHECK(qbt_receive(q, untouched[i], lengths[i]) == lengths[i]);
++    CHECK(u.rx_len == lengths[i] && !memcmp(u.rx_buf, untouched[i], lengths[i]));
++  }
++  CHECK(q->stats.le_conn_param_clamps == 4);
++
++  /* Disabled through the service: nothing is forwarded, so nothing is rewritten or counted. */
++  qbt_set_service(q, false);
++  u.rx_len = 0;
++  CHECK(qbt_receive(q, h4_request, sizeof(h4_request)) == sizeof(h4_request));
++  CHECK(u.rx_len == 0 && q->stats.le_conn_param_clamps == 4);
++  qbt_set_service(q, true);
++
++  /* Disabling the floor stops the rewrites; a floor sanitized to 0x0006 never clamps. */
++  qbt_set_le_conn_param_min_interval(q, 0);
++  u.rx_len = 0;
++  CHECK(qbt_receive(q, h4_request, sizeof(h4_request)) == sizeof(h4_request));
++  CHECK(u.rx_len == sizeof(h4_request) && !memcmp(u.rx_buf, h4_request, sizeof(h4_request)));
++  CHECK(q->stats.le_conn_param_clamps == 4);
++  qbt_set_le_conn_param_min_interval(q, 4);
++  CHECK(q->le_conn_param_min_interval == 6);
++  u.rx_len = 0;
++  CHECK(qbt_receive(q, h4_request, sizeof(h4_request)) == sizeof(h4_request));
++  CHECK(u.rx_len == sizeof(h4_request) && !memcmp(u.rx_buf, h4_request, sizeof(h4_request)));
++  CHECK(q->stats.le_conn_param_clamps == 4);
++
++  /* A floor above 0x0C80 is sanitized to 0x0C80 and lifts a 95-105 ms request all the way. */
++  const uint8_t h4_slow[14] = { 0x04, 0x3e, 0x0b, 0x06, 0x01, 0x00, 76, 0, 84, 0, 1, 0, 0xf4, 0x01 };
++  const uint8_t h4_slow_clamped[14] = { 0x04, 0x3e, 0x0b, 0x06, 0x01, 0x00, 0x80, 0x0c, 0x80, 0x0c, 1, 0, 0x41, 0x06 };
++  qbt_set_le_conn_param_min_interval(q, 0xffff);
++  CHECK(q->le_conn_param_min_interval == 0x0c80);
++  u.rx_len = 0;
++  CHECK(qbt_receive(q, h4_slow, sizeof(h4_slow)) == sizeof(h4_slow));
++  CHECK(u.rx_len == sizeof(h4_slow_clamped) && !memcmp(u.rx_buf, h4_slow_clamped, sizeof(h4_slow_clamped)));
++  qbt_get_stats(q, &stats);
++  CHECK(stats.le_conn_param_clamps == 5 && q->stats.le_conn_param_clamps == 5);
++
++  qbt_destroy(q);
++}
++
++int main(void) {
++  test_disabled_and_sanitize_low();
++  test_below_floor();
++  test_partially_below_floor();
++  test_at_or_above_floor();
++  test_tiny_timeout();
++  test_extreme_latency_high_floor();
++  test_sanitize_high_and_setter();
++  test_malformed();
++  test_receive_forward_path();
++  printf("PASS: qbt le_conn_param_test (%d checks)\n", g_checks);
++  return 0;
++}
+diff --git a/tests/runtime.c b/tests/runtime.c
+index e771f5b..9e2ba5d 100644
+--- a/tests/runtime.c
++++ b/tests/runtime.c
+@@ -355,4 +355,73 @@ static void refused_write(void){
+     qbt_get_stats(f->q,&stats);assert(stats.tx_refused==5);
+     destroy(f);free(f);
+ }
+-int main(void){initialization();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}
++/* The LE connection parameter floor is board policy, not link state: qbt_boot resets the core for
++ * a first boot, a Bluetooth off/on cycle and recovery from a controller fault, and must keep it. */
++static void le_conn_param_floor_persists(void){
++    struct fixture *f=calloc(1,sizeof(*f));make(f,3);
++    uint8_t request[14]={4,0x3e,0x0b,0x06,1,0,6,0,8,0,5,0,0xf4,1};
++    uint8_t clamped[14]={4,0x3e,0x0b,0x06,1,0,12,0,12,0,5,0,0xf4,1};
++    assert(!f->q->le_conn_param_min_interval); /* qbt_create default */
++    qbt_set_le_conn_param_min_interval(f->q,12); /* chosen before the first boot */
++    for(unsigned cycle=0;cycle<3;cycle++){
++        if(cycle==1)assert(!qbt_shutdown(f->q)); /* Bluetooth off, then on */
++        if(cycle==2)qbt_fail(f->q,-EIO); /* controller fault, then recovery */
++        assert(!boot(f));qbt_set_service(f->q,true);
++        assert(f->q->le_conn_param_min_interval==12);
++        f->received_length=0;
++        assert(qbt_receive(f->q,request,sizeof(request))==sizeof(request));
++        assert(f->received_length==sizeof(clamped)&&!memcmp(f->received,clamped,sizeof(clamped)));
++        struct qbt_stats stats;qbt_get_stats(f->q,&stats);assert(stats.le_conn_param_clamps==cycle+1);
++    }
++    /* Cleared before a boot stays cleared after it. */
++    qbt_set_le_conn_param_min_interval(f->q,0);assert(!qbt_shutdown(f->q));assert(!boot(f));qbt_set_service(f->q,true);
++    f->received_length=0;assert(qbt_receive(f->q,request,sizeof(request))==sizeof(request));
++    assert(f->received_length==sizeof(request)&&!memcmp(f->received,request,sizeof(request)));
++    destroy(f);free(f);
++}
++static void le_input(struct fixture *f,const uint8_t *p,size_t n){
++    size_t used=qbt_receive(f->q,p,n);assert(used==n);qbt_step(f->q);
++}
++static void le_ready_events(void){
++    struct fixture *f=calloc(1,sizeof(*f));make(f,3);assert(!boot(f));qbt_set_service(f->q,true);
++    const uint8_t local_features[]={4,0x0e,0x0c,1,0x03,0x20,0,0x3f,1,0,0,0,0,0,0};
++    le_input(f,local_features,sizeof(local_features));assert(f->q->le_features_valid);
++    const uint8_t mask[]={1,0x01,0x20,8,0x1f,0,0,0,0,0,0,0};
++    assert(!qbt_transmit(f->q,mask,sizeof(mask)));drive(f,20);
++    assert((f->tx_frame[4]&0x40)&&(f->tx_frame[5]&0x08));
++    const uint8_t connection[]={4,0x3e,0x13,0x01,0,0x0b,0,0,0,1,2,3,4,5,6,0x18,0,0,0,0xc8,0,0};
++    le_input(f,connection,sizeof(connection));assert(f->q->le_handle_count==1&&f->q->le_handles[0]==0x0b);
++    const uint8_t remote_and_acl[]={
++        4,0x3e,0x0c,0x04,0,0x0b,0,0x3d,0,0,0,0,0,0,0,
++        2,0x0b,0x20,2,0,0xaa,0xbb,
++    };
++    f->received_length=0;f->receive_room=0;
++    size_t used=qbt_receive(f->q,remote_and_acl,sizeof(remote_and_acl));
++    assert(used==15&&f->received_length==0&&f->q->le_pending_count==1);
++    f->receive_room=sizeof(f->received);qbt_step(f->q);
++    assert(f->received_length==29&&f->q->le_pending_count==0);
++    assert(!memcmp(f->received,remote_and_acl,15));
++    const uint8_t expected_length[]={4,0x3e,0x0b,0x07,0x0b,0,0x1b,0,0x48,1,0x1b,0,0x48,1};
++    assert(!memcmp(f->received+15,expected_length,sizeof(expected_length)));
++    le_input(f,remote_and_acl+15,sizeof(remote_and_acl)-15);
++    assert(f->received_length==36&&!memcmp(f->received+29,remote_and_acl+15,7));
++    /* A repeated feature reply, a real controller event, and a BLE 4.x peer
++     * must not create duplicate or unnecessary synthetic events. */
++    le_input(f,remote_and_acl,15);assert(!f->q->le_pending_count);
++    const uint8_t real_length[]={4,0x3e,0x0b,0x07,0x0b,0,0xfb,0,0x48,8,0xfb,0,0x48,8};
++    le_input(f,real_length,sizeof(real_length));le_input(f,remote_and_acl,15);
++    assert(!f->q->le_pending_count);
++    const uint8_t ble40[]={4,0x3e,0x0c,0x04,0,0x0b,0,1,0,0,0,0,0,0,0};
++    f->q->le_ready[0]=0;le_input(f,ble40,sizeof(ble40));
++    assert(!f->q->le_pending_count);
++    /* DLE and 2M PHY together preserve their required order. */
++    f->q->le_ready[0]=0;
++    const uint8_t dle_phy[]={4,0x3e,0x0c,0x04,0,0x0b,0,0x20,1,0,0,0,0,0,0};
++    f->received_length=0;f->receive_room=sizeof(f->received);le_input(f,dle_phy,sizeof(dle_phy));
++    assert(f->received_length==15+14+9&&f->received[18]==0x07&&f->received[32]==0x0c);
++    const uint8_t disconnect[]={4,0x05,4,0,0x0b,0,0x16};
++    le_input(f,disconnect,sizeof(disconnect));assert(!f->q->le_handle_count);
++    le_input(f,dle_phy,sizeof(dle_phy));assert(!f->q->le_pending_count);
++    destroy(f);free(f);
++}
++int main(void){initialization();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();le_conn_param_floor_persists();le_ready_events();puts("PASS: combined QcaBluetooth PR #12 + #13 + #14");}
+diff --git a/tools/test-ble-adv.py b/tools/test-ble-adv.py
+new file mode 100644
+index 0000000..ab5f2c8
+--- /dev/null
++++ b/tools/test-ble-adv.py
+@@ -0,0 +1,17 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Exercise stylus discovery through the H4 receive path on the host."""
++from pathlib import Path
++import subprocess
++
++root = Path(__file__).resolve().parents[1]
++out = root / "out/ble-adv-test"
++out.mkdir(parents=True, exist_ok=True)
++exe = out / "ble-adv"
++subprocess.run([
++    "clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
++    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++    "-Iinclude", "-Isrc", "tests/ble_adv_fixup_test.c", "src/qbt_core.c",
++    "-o", str(exe),
++], cwd=root, check=True)
++subprocess.run([exe], check=True)
+diff --git a/tools/test-le-conn-param.py b/tools/test-le-conn-param.py
+new file mode 100755
+index 0000000..c4eacd9
+--- /dev/null
++++ b/tools/test-le-conn-param.py
+@@ -0,0 +1,39 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Host ASan/UBSan test for the opt-in LE Remote Connection Parameter Request (0x3E/0x06) interval floor."""
++import hashlib
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++root = Path(__file__).resolve().parents[1]
++out = root / "out/le-conn-param-test"
++out.mkdir(parents=True, exist_ok=True)
++sources = ["src/qbt_core.c", "tests/le_conn_param_test.c"]
++cmd = [
++    "clang", "-std=c11", "-O1", "-g",
++    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-sign-compare",
++    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
++    *["-I" + str(root / d) for d in ["include", "src"]],
++    *[str(root / s) for s in sources],
++    "-o", str(out / "le-conn-param"),
++]
++subprocess.run(cmd, check=True)
++res = subprocess.run(
++    [str(out / "le-conn-param")],
++    text=True, capture_output=True,
++    env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": "detect_leaks=0"},
++)
++if res.returncode != 0 or res.stderr:
++    sys.stderr.write(res.stdout + res.stderr)
++    raise SystemExit(f"FAIL: le_conn_param_test exited with {res.returncode}")
++print(res.stdout, end="")
++(out / "report.json").write_text(json.dumps({
++    "passed": True,
++    "hardware_verified": False,
++    "sanitizers": ["address", "undefined"],
++    "output": res.stdout.strip(),
++    "inputs": {s: hashlib.sha256((root / s).read_bytes()).hexdigest() for s in sources},
++}, indent=2) + "\n")

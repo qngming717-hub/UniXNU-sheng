@@ -1,0 +1,173 @@
+name: kernel-fast-bt-pen
+
+on:
+  push:
+    branches:
+      - feat/sheng-v1.1.2-unixnu-bt-pen
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-kernel:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: recursive
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          fetch-depth: 1
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: apply unixnu partition, QcaBluetooth #12/#13/#14, and Focus Pen driver PRs
+        run: |
+          set -euo pipefail
+
+          # 1. Restrict ShengUfs storage to the dedicated 40 GiB unixnu partition
+          test "$(git -C device/drivers/ShengUfs rev-parse HEAD)" = d9cdb02ce0f9a601224612cbbc791dc71c101801
+          python3 - <<'PY'
+          from pathlib import Path
+          f = Path("device/drivers/ShengUfs/RootLayout.h")
+          src = f.read_text()
+          before = 'static const char wanted[] = "userdata";'
+          after  = 'static const char wanted[] = "unixnu";'
+          if src.count(before) != 1:
+              raise SystemExit("Unexpected UFS layout reader")
+          f.write_text(
+              src.replace(before, after)
+                 .replace('duplicate userdata partition', 'duplicate unixnu partition')
+                 .replace('no userdata partition', 'no unixnu partition')
+          )
+          PY
+          grep -F 'static const char wanted[] = "unixnu";' device/drivers/ShengUfs/RootLayout.h
+
+          # 2. Update ShengNovatekTouch to PR #9 (active stylus mode helpers)
+          test "$(git -C device/drivers/ShengNovatekTouch rev-parse HEAD)" = 3a7a0be1334fbebaea5081400e2d5481de4a26b4
+          git -C device/drivers/ShengNovatekTouch fetch --depth 20 origin pull/9/head
+          git -C device/drivers/ShengNovatekTouch checkout FETCH_HEAD
+          test "$(git -C device/drivers/ShengNovatekTouch rev-parse HEAD)" = bde30ecfe4d1269727b83e8e6cd3d4c4466d5d74
+
+          # 3. Update ShengHidInput to PR #12 (Xiaomi Focus Pen BLE pressure & button intake)
+          test "$(git -C device/drivers/ShengHidInput rev-parse HEAD)" = 57ad33add7ec79c129c0c657307e009c2f09ff3a
+          git -C device/drivers/ShengHidInput fetch --depth 20 origin pull/12/head
+          git -C device/drivers/ShengHidInput checkout FETCH_HEAD
+          test "$(git -C device/drivers/ShengHidInput rev-parse HEAD)" = 49c3721bbc16a0fb918a25bafc797067727f6507
+
+          # 4. Apply combined QcaBluetooth PR #12 + #13 + #14 patch
+          test "$(git -C device/drivers/QcaBluetooth rev-parse HEAD)" = 2e10ce0cb3282d24ba511dc3ac11b9d108ec2073
+          git -C device/drivers/QcaBluetooth apply "$PWD/device/patches/local/qbt-pr12-13-14.patch"
+          git -C device/drivers/QcaBluetooth diff --stat
+
+      - name: host unit tests (fail-fast before kernel build)
+        run: |
+          set -euo pipefail
+          python3 device/drivers/QcaBluetooth/tools/test-ble-adv.py
+          python3 device/drivers/QcaBluetooth/tools/test-le-conn-param.py
+          python3 device/drivers/QcaBluetooth/tools/test-runtime.py
+          python3 device/scripts/check-sheng-pen-host.py
+
+      - name: minimal kernel build tools
+        run: |
+          brew install dtc llvm lld cmake ninja bison unifdef zstd blacktop/tap/ipsw
+          BISON_PREFIX=$(brew --prefix bison)
+          echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
+          for t in clang xcodebuild make git ninja cmake dtc aea compression_tool ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+          done
+
+      - name: prepare wifi headers and small proprietary firmware
+        working-directory: device
+        run: |
+          set -euo pipefail
+          if [ ! -d drivers/Ath12kWifi/deps/linux ]; then
+            python3 drivers/Ath12kWifi/tools/fetch-sources.py
+          fi
+          python3 scripts/extract-files.py --device "$PWD"
+
+      - name: build macOS 27.3 16K kernel only
+        env:
+          UNIXNU_PAGE_SIZE: "16384"
+          UNIXNU_GPU_BACKEND: "native"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 UniXNU/unixnu build kernel -D "$PWD/device" --os macos-27 --gpu-backend native
+          grep -F 'static const char wanted[] = "unixnu";' device/drivers/ShengUfs/RootLayout.h
+
+      - name: patch entry probe, seal FIPS POST HMAC, and verify kernel binary
+        run: |
+          set -euo pipefail
+          WORK="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          mkdir -p out-kernel
+          cp "$WORK/kernel/kernel.macho" out-kernel/kernel.macho
+
+          BOOT_ARGS="debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-phase=4 offline-key-events=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 touch-split=1 buttons=1 keyboard=1 log=1 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 data-persist=2 backlight=1 cpufreq=4 dpu-scanout=2 dpu-ubwc=2 dpu-vblank=1 dp=3 no-lc=1 vsync=120 vsync-fixed=1 usb=1 adsp=2 audio=4 wifi=5 apfs-boot-shim=1 ethernet=1 bluetooth=1 awdl=1 als=2 fb-half=2 gpu-power=9 gpu-metal=1 fb-gpu=1 fb-bgra=1 gpu-dcvs=1 gpu-addon=1 timebase-hz=24000000 ca-triple-buffer=1 uefi-watchdog=1 vm_compression_limit=163840 ci-mps=0 fingerprint=1 touch-pen=4 data-reset=1 aks-data-identity=2"
+
+          (
+            cd UniXNU
+            UNIXNU_UEFI="$PWD/../uefi-sheng" python3 scripts/patch-xnu-entry-probe.py "$PWD/../out-kernel/kernel.macho" --panic-screen --no-reset
+            UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.3 python3 scripts/seal-source-crypto-kernel.py "$PWD/../out-kernel/kernel.macho" --kernel-args "$BOOT_ARGS"
+          )
+
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          k = Path("out-kernel/kernel.macho").read_bytes()
+          h = hashlib.sha256(k).hexdigest()
+          meta = json.loads(Path("out-kernel/kernel.macho.crypto-hmac.json").read_text())
+          assert meta["kernel_sha256"] == h, "HMAC report sha256 mismatch"
+          assert k.count(b"no unixnu partition") == 1, f"unixnu count={k.count(b'no unixnu partition')}"
+          assert b"duplicate unixnu partition" in k, "missing duplicate unixnu partition"
+          assert k.count(b"no userdata partition") == 0, "unexpected userdata partition string!"
+          assert b"ShengPenHidService" in k, "missing ShengPenHidService"
+          assert b"Xiaomi Focus Pen" in k, "missing Xiaomi Focus Pen ADV profile"
+          print(f"PASS kernel binary verified: {len(k)} bytes, sha256={h}")
+          PY
+
+      - name: upload sealed kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-macos-16k-bt-pen
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            out-kernel/kernel.macho
+            out-kernel/kernel.macho.crypto-hmac.json
