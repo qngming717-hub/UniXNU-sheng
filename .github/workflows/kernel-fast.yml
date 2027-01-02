@@ -1,9 +1,6 @@
 name: kernel-fast-bt-pen
 
 on:
-  push:
-    branches:
-      - feat/sheng-v1.1.2-unixnu-bt-pen
   workflow_dispatch:
 
 permissions:
@@ -31,14 +28,6 @@ jobs:
           ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
           path: UniXNU
           submodules: recursive
-
-      - uses: actions/checkout@v4
-        with:
-          repository: UniXNU/uefi-sheng
-          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
-          path: uefi-sheng
-          submodules: false
-          fetch-depth: 1
 
       - name: select Xcode
         run: |
@@ -104,27 +93,14 @@ jobs:
           python3 device/drivers/QcaBluetooth/tools/test-runtime.py
           python3 device/scripts/check-sheng-pen-host.py
 
-      - name: minimal kernel build tools
+      - name: minimal kernel build tools (no llvm/lld source builds)
         run: |
           set -euo pipefail
-          # Reuse preinstalled llvm@20 on Intel runners (avoid 3h llvm source build); use bottles on ARM64
+          # Reuse preinstalled llvm@20, cmake, ninja, zstd on macos-26-intel (proven 30s)
+          LLVM20_PREFIX=$(brew --prefix llvm@20)
           LLVM_LINK=$(brew --prefix llvm)
-          LLD_LINK=$(brew --prefix lld)
-          if [ -x "$(brew --prefix llvm@20 2>/dev/null || true)/bin/llvm-objcopy" ]; then
-            LLVM20_PREFIX=$(brew --prefix llvm@20)
-            [ -e "$LLVM_LINK" ] || ln -sfn "$LLVM20_PREFIX" "$LLVM_LINK"
-          elif [ ! -x "$LLVM_LINK/bin/llvm-objcopy" ]; then
-            brew install llvm
-          fi
-          if [ ! -x "$LLVM_LINK/bin/ld.lld" ] && [ ! -x "$LLD_LINK/bin/ld.lld" ]; then
-            if [ -x "$(brew --prefix lld@20 2>/dev/null || true)/bin/ld.lld" ]; then
-              ln -sfn "$(brew --prefix lld@20)" "$LLD_LINK"
-            elif brew install --force-bottle lld@20 2>/dev/null; then
-              ln -sfn "$(brew --prefix lld@20)" "$LLD_LINK"
-            else
-              brew install --force-bottle lld
-            fi
-          fi
+          [ -x "$LLVM20_PREFIX/bin/llvm-objcopy" ] || { echo "missing preinstalled llvm@20"; exit 1; }
+          [ -e "$LLVM_LINK" ] || ln -sfn "$LLVM20_PREFIX" "$LLVM_LINK"
           brew install dtc bison unifdef blacktop/tap/ipsw
           BISON_PREFIX=$(brew --prefix bison)
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
@@ -132,12 +108,7 @@ jobs:
           for t in clang xcodebuild make git ninja cmake dtc aea compression_tool ipsw unifdef zstd; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
-          for t in clang llvm-objcopy llvm-nm llvm-size llvm-readelf; do
-            [ -x "$LLVM_LINK/bin/$t" ] || { echo "missing LLVM tool: $LLVM_LINK/bin/$t"; exit 1; }
-          done
-          if [ ! -x "$LLVM_LINK/bin/ld.lld" ] && [ ! -x "$LLD_LINK/bin/ld.lld" ]; then
-            echo "missing ld.lld in $LLVM_LINK/bin or $LLD_LINK/bin"; exit 1
-          fi
+          [ -x "$LLVM_LINK/bin/llvm-objcopy" ] || { echo "missing llvm-objcopy"; exit 1; }
 
       - name: prepare wifi headers and small proprietary firmware
         working-directory: device
@@ -190,6 +161,65 @@ jobs:
           python3 UniXNU/unixnu build kernel -D "$PWD/device" --os macos-27 --gpu-backend native
           grep -F 'static const char wanted[] = "unixnu";' device/drivers/ShengUfs/RootLayout.h
 
+          # Quick pre-seal sanity checks before uploading to Ubuntu sealer
+          DATA_UUID="$DATA_UUID" python3 - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          k = Path("UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho").read_bytes()
+          expected_uuid = os.environ["DATA_UUID"].encode("ascii")
+          assert k.count(b"no unixnu partition") == 1, f"unixnu count={k.count(b'no unixnu partition')}"
+          assert b"duplicate unixnu partition" in k, "missing duplicate unixnu partition"
+          assert k.count(b"no userdata partition") == 0, "unexpected userdata partition string!"
+          assert k.count(expected_uuid) == 1, f"expected Data volume UUID count={k.count(expected_uuid)}"
+          assert k.count(b"79157BD4-6A8C-45D6-A0EB-11FEA89BDE46") == 0, "default template Data UUID still present!"
+          assert b"ShengPenHidService" in k, "missing ShengPenHidService"
+          assert b"Xiaomi Focus Pen" in k, "missing Xiaomi Focus Pen ADV profile"
+          print(f"PASS pre-seal kernel verified: {len(k)} bytes, sha256={hashlib.sha256(k).hexdigest()}")
+          PY
+
+      - name: upload prelinked kernel for sealing
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-raw-bt-pen
+          retention-days: 1
+          if-no-files-found: error
+          path: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/kernel/kernel.macho
+
+  seal-kernel:
+    needs: build-kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: false
+          fetch-depth: 1
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-raw-bt-pen
+          path: out-kernel
+
+      - name: install clang, lld, and llvm binutils (fast apt)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+          for t in clang ld.lld llvm-objcopy llvm-nm llvm-size llvm-readelf; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+          done
+
       - name: patch entry probe, seal FIPS POST HMAC, and verify kernel binary
         env:
           DATA_VOLUME_UUID: ${{ secrets.UNIXNU_BT_PEN_DATA_UUID }}
@@ -198,17 +228,12 @@ jobs:
           DATA_UUID=$(printf '%s' "$DATA_VOLUME_UUID" | tr '[:lower:]' '[:upper:]')
           echo "::add-mask::$DATA_VOLUME_UUID"
           echo "::add-mask::$DATA_UUID"
-          WORK="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
-          mkdir -p out-kernel
-          cp "$WORK/kernel/kernel.macho" out-kernel/kernel.macho
 
           BOOT_ARGS="debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-phase=4 offline-key-events=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 touch-split=1 buttons=1 keyboard=1 log=1 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 data-persist=2 backlight=1 cpufreq=4 dpu-scanout=2 dpu-ubwc=2 dpu-vblank=1 dp=3 no-lc=1 vsync=120 vsync-fixed=1 usb=1 adsp=2 audio=4 wifi=5 apfs-boot-shim=1 ethernet=1 bluetooth=1 awdl=1 als=2 fb-half=2 gpu-power=9 gpu-metal=1 fb-gpu=1 fb-bgra=1 gpu-dcvs=1 gpu-addon=1 timebase-hz=24000000 ca-triple-buffer=1 uefi-watchdog=1 vm_compression_limit=163840 ci-mps=0 fingerprint=1 touch-pen=4 data-reset=1 aks-data-identity=2"
 
-          LLVM_BIN="$(brew --prefix llvm)/bin"
-          LLD_BIN="$(brew --prefix lld)/bin"
           (
             cd UniXNU
-            PATH="$LLVM_BIN:$LLD_BIN:$PATH" UNIXNU_UEFI="$PWD/../uefi-sheng" python3 scripts/patch-xnu-entry-probe.py "$PWD/../out-kernel/kernel.macho" --panic-screen --no-reset
+            UNIXNU_UEFI="$PWD/../uefi-sheng" python3 scripts/patch-xnu-entry-probe.py "$PWD/../out-kernel/kernel.macho" --panic-screen --no-reset
             UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.3 python3 scripts/seal-source-crypto-kernel.py "$PWD/../out-kernel/kernel.macho" --kernel-args "$BOOT_ARGS"
           )
 
@@ -227,7 +252,7 @@ jobs:
           assert k.count(b"79157BD4-6A8C-45D6-A0EB-11FEA89BDE46") == 0, "default template Data UUID still present!"
           assert b"ShengPenHidService" in k, "missing ShengPenHidService"
           assert b"Xiaomi Focus Pen" in k, "missing Xiaomi Focus Pen ADV profile"
-          print(f"PASS kernel binary verified: {len(k)} bytes, sha256={h}")
+          print(f"PASS sealed kernel verified: {len(k)} bytes, sha256={h}")
           PY
 
       - name: upload sealed kernel
