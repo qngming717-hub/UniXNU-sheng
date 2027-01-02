@@ -107,20 +107,37 @@ jobs:
       - name: minimal kernel build tools
         run: |
           set -euo pipefail
-          # Reuse preinstalled llvm@20, cmake, ninja, zstd on macos-26-intel to avoid compiling llvm from source
-          LLVM20_PREFIX=$(brew --prefix llvm@20)
+          # Reuse preinstalled llvm@20 on Intel runners (avoid 3h llvm source build); use bottles on ARM64
           LLVM_LINK=$(brew --prefix llvm)
-          [ -x "$LLVM20_PREFIX/bin/llvm-objcopy" ] || { echo "missing preinstalled llvm@20"; exit 1; }
-          if [ ! -e "$LLVM_LINK" ]; then
-            ln -sfn "$LLVM20_PREFIX" "$LLVM_LINK"
+          LLD_LINK=$(brew --prefix lld)
+          if [ -x "$(brew --prefix llvm@20 2>/dev/null || true)/bin/llvm-objcopy" ]; then
+            LLVM20_PREFIX=$(brew --prefix llvm@20)
+            [ -e "$LLVM_LINK" ] || ln -sfn "$LLVM20_PREFIX" "$LLVM_LINK"
+          elif [ ! -x "$LLVM_LINK/bin/llvm-objcopy" ]; then
+            brew install llvm
+          fi
+          if [ ! -x "$LLVM_LINK/bin/ld.lld" ] && [ ! -x "$LLD_LINK/bin/ld.lld" ]; then
+            if [ -x "$(brew --prefix lld@20 2>/dev/null || true)/bin/ld.lld" ]; then
+              ln -sfn "$(brew --prefix lld@20)" "$LLD_LINK"
+            elif brew install --force-bottle lld@20 2>/dev/null; then
+              ln -sfn "$(brew --prefix lld@20)" "$LLD_LINK"
+            else
+              brew install --force-bottle lld
+            fi
           fi
           brew install dtc bison unifdef blacktop/tap/ipsw
           BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
           for t in clang xcodebuild make git ninja cmake dtc aea compression_tool ipsw unifdef zstd; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
-          [ -x "$(brew --prefix llvm)/bin/llvm-objcopy" ] || { echo "missing llvm-objcopy"; exit 1; }
+          for t in clang llvm-objcopy llvm-nm llvm-size llvm-readelf; do
+            [ -x "$LLVM_LINK/bin/$t" ] || { echo "missing LLVM tool: $LLVM_LINK/bin/$t"; exit 1; }
+          done
+          if [ ! -x "$LLVM_LINK/bin/ld.lld" ] && [ ! -x "$LLD_LINK/bin/ld.lld" ]; then
+            echo "missing ld.lld in $LLVM_LINK/bin or $LLD_LINK/bin"; exit 1
+          fi
 
       - name: prepare wifi headers and small proprietary firmware
         working-directory: device
@@ -131,41 +148,83 @@ jobs:
           fi
           python3 scripts/extract-files.py --device "$PWD"
 
-      - name: build macOS 27.3 16K kernel only
+      - name: defconfig, bind existing Data UUID, and build macOS 27.3 16K kernel only
         env:
           UNIXNU_PAGE_SIZE: "16384"
           UNIXNU_GPU_BACKEND: "native"
+          DATA_VOLUME_UUID: ${{ secrets.UNIXNU_BT_PEN_DATA_UUID }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          DATA_UUID=$(printf '%s' "$DATA_VOLUME_UUID" | tr '[:lower:]' '[:upper:]')
+          echo "::add-mask::$DATA_VOLUME_UUID"
+          echo "::add-mask::$DATA_UUID"
+          if ! [[ "$DATA_UUID" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]]; then
+            echo "Invalid data_volume_uuid format" >&2
+            exit 1
+          fi
+
+          python3 UniXNU/unixnu defconfig sheng_macos_defconfig -D "$PWD/device" --os macos-27
+
+          # Bind CONFIG_XNU_OWNER_DATA_VOLUME_UUID to existing macOS Data volume (replaces runtime.bind_seed)
+          CFG="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/.config"
+          DATA_UUID="$DATA_UUID" CFG="$CFG" python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          cfg = Path(os.environ["CFG"])
+          uuid = os.environ["DATA_UUID"]
+          text = cfg.read_text(encoding="utf-8")
+          new_text, count = re.subn(
+              r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',
+              f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{uuid}"',
+              text,
+              flags=re.M,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected exactly 1 CONFIG_XNU_OWNER_DATA_VOLUME_UUID entry, got {count}")
+          cfg.write_text(new_text, encoding="utf-8")
+          assert f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{uuid}"' in cfg.read_text(encoding="utf-8")
+          print("Bound CONFIG_XNU_OWNER_DATA_VOLUME_UUID successfully.")
+          PY
+
           python3 UniXNU/unixnu build kernel -D "$PWD/device" --os macos-27 --gpu-backend native
           grep -F 'static const char wanted[] = "unixnu";' device/drivers/ShengUfs/RootLayout.h
 
       - name: patch entry probe, seal FIPS POST HMAC, and verify kernel binary
+        env:
+          DATA_VOLUME_UUID: ${{ secrets.UNIXNU_BT_PEN_DATA_UUID }}
         run: |
           set -euo pipefail
+          DATA_UUID=$(printf '%s' "$DATA_VOLUME_UUID" | tr '[:lower:]' '[:upper:]')
+          echo "::add-mask::$DATA_VOLUME_UUID"
+          echo "::add-mask::$DATA_UUID"
           WORK="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
           mkdir -p out-kernel
           cp "$WORK/kernel/kernel.macho" out-kernel/kernel.macho
 
           BOOT_ARGS="debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-phase=4 offline-key-events=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 touch-split=1 buttons=1 keyboard=1 log=1 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 data-persist=2 backlight=1 cpufreq=4 dpu-scanout=2 dpu-ubwc=2 dpu-vblank=1 dp=3 no-lc=1 vsync=120 vsync-fixed=1 usb=1 adsp=2 audio=4 wifi=5 apfs-boot-shim=1 ethernet=1 bluetooth=1 awdl=1 als=2 fb-half=2 gpu-power=9 gpu-metal=1 fb-gpu=1 fb-bgra=1 gpu-dcvs=1 gpu-addon=1 timebase-hz=24000000 ca-triple-buffer=1 uefi-watchdog=1 vm_compression_limit=163840 ci-mps=0 fingerprint=1 touch-pen=4 data-reset=1 aks-data-identity=2"
 
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          LLD_BIN="$(brew --prefix lld)/bin"
           (
             cd UniXNU
-            UNIXNU_UEFI="$PWD/../uefi-sheng" python3 scripts/patch-xnu-entry-probe.py "$PWD/../out-kernel/kernel.macho" --panic-screen --no-reset
+            PATH="$LLVM_BIN:$LLD_BIN:$PATH" UNIXNU_UEFI="$PWD/../uefi-sheng" python3 scripts/patch-xnu-entry-probe.py "$PWD/../out-kernel/kernel.macho" --panic-screen --no-reset
             UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.3 python3 scripts/seal-source-crypto-kernel.py "$PWD/../out-kernel/kernel.macho" --kernel-args "$BOOT_ARGS"
           )
 
-          python3 - <<'PY'
-          import hashlib, json
+          DATA_UUID="$DATA_UUID" python3 - <<'PY'
+          import hashlib, json, os
           from pathlib import Path
           k = Path("out-kernel/kernel.macho").read_bytes()
           h = hashlib.sha256(k).hexdigest()
           meta = json.loads(Path("out-kernel/kernel.macho.crypto-hmac.json").read_text())
+          expected_uuid = os.environ["DATA_UUID"].encode("ascii")
           assert meta["kernel_sha256"] == h, "HMAC report sha256 mismatch"
           assert k.count(b"no unixnu partition") == 1, f"unixnu count={k.count(b'no unixnu partition')}"
           assert b"duplicate unixnu partition" in k, "missing duplicate unixnu partition"
           assert k.count(b"no userdata partition") == 0, "unexpected userdata partition string!"
+          assert k.count(expected_uuid) == 1, f"expected Data volume UUID count={k.count(expected_uuid)}"
+          assert k.count(b"79157BD4-6A8C-45D6-A0EB-11FEA89BDE46") == 0, "default template Data UUID still present!"
           assert b"ShengPenHidService" in k, "missing ShengPenHidService"
           assert b"Xiaomi Focus Pen" in k, "missing Xiaomi Focus Pen ADV profile"
           print(f"PASS kernel binary verified: {len(k)} bytes, sha256={h}")
