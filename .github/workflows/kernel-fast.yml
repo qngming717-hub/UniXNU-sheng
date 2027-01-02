@@ -68,17 +68,22 @@ jobs:
           PY
           grep -F 'static const char wanted[] = "unixnu";' device/drivers/ShengUfs/RootLayout.h
 
-          # 2. Update ShengNovatekTouch to PR #9 (active stylus mode helpers)
+          # 2. Apply ShengNovatekTouch PR #9 as working-tree patch so feeds.py:update_submodules() preserves it
           test "$(git -C device/drivers/ShengNovatekTouch rev-parse HEAD)" = 3a7a0be1334fbebaea5081400e2d5481de4a26b4
-          git -C device/drivers/ShengNovatekTouch fetch --depth 20 origin pull/9/head
-          git -C device/drivers/ShengNovatekTouch checkout FETCH_HEAD
-          test "$(git -C device/drivers/ShengNovatekTouch rev-parse HEAD)" = bde30ecfe4d1269727b83e8e6cd3d4c4466d5d74
+          git -C device/drivers/ShengNovatekTouch fetch --depth 1 origin pull/9/head
+          test "$(git -C device/drivers/ShengNovatekTouch rev-parse FETCH_HEAD)" = bde30ecfe4d1269727b83e8e6cd3d4c4466d5d74
+          git -C device/drivers/ShengNovatekTouch diff HEAD FETCH_HEAD | git -C device/drivers/ShengNovatekTouch apply
+          ! git -C device/drivers/ShengNovatekTouch diff --quiet HEAD --
+          git -C device/drivers/ShengNovatekTouch diff --stat
 
-          # 3. Update ShengHidInput to PR #12 (Xiaomi Focus Pen BLE pressure & button intake)
+          # 3. Apply ShengHidInput PR #12 as working-tree patch so feeds.py:update_submodules() preserves it
           test "$(git -C device/drivers/ShengHidInput rev-parse HEAD)" = 57ad33add7ec79c129c0c657307e009c2f09ff3a
-          git -C device/drivers/ShengHidInput fetch --depth 20 origin pull/12/head
-          git -C device/drivers/ShengHidInput checkout FETCH_HEAD
-          test "$(git -C device/drivers/ShengHidInput rev-parse HEAD)" = 49c3721bbc16a0fb918a25bafc797067727f6507
+          git -C device/drivers/ShengHidInput fetch --depth 1 origin pull/12/head
+          test "$(git -C device/drivers/ShengHidInput rev-parse FETCH_HEAD)" = 49c3721bbc16a0fb918a25bafc797067727f6507
+          git -C device/drivers/ShengHidInput diff HEAD FETCH_HEAD | git -C device/drivers/ShengHidInput apply
+          ! git -C device/drivers/ShengHidInput diff --quiet HEAD --
+          test -f device/drivers/ShengHidInput/PenBlePressure.h
+          git -C device/drivers/ShengHidInput diff --stat
 
           # 4. Apply combined QcaBluetooth PR #12 + #13 + #14 patch
           test "$(git -C device/drivers/QcaBluetooth rev-parse HEAD)" = 2e10ce0cb3282d24ba511dc3ac11b9d108ec2073
@@ -160,6 +165,9 @@ jobs:
 
           python3 UniXNU/unixnu build kernel -D "$PWD/device" --os macos-27 --gpu-backend native
           grep -F 'static const char wanted[] = "unixnu";' device/drivers/ShengUfs/RootLayout.h
+          test -f device/drivers/ShengHidInput/PenBlePressure.h
+          ! git -C device/drivers/ShengNovatekTouch diff --quiet HEAD --
+          ! git -C device/drivers/QcaBluetooth diff --quiet HEAD --
 
           # Quick pre-seal sanity checks before uploading to Ubuntu sealer
           DATA_UUID="$DATA_UUID" python3 - <<'PY'
